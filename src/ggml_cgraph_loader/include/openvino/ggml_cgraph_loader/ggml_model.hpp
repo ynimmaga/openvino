@@ -4,7 +4,7 @@
 // EXPERIMENTAL. Executes a GGUF model on a ggml backend (Vulkan, CPU, CUDA, Metal, ...) from a
 // graph topology dumped offline from llama.cpp.
 //
-// The topology is captured once, offline, by the dump_cgraph tool into an "ov-cgraph-v1"
+// The topology is captured once, offline, by the dump_cgraph tool into an "ov-cgraph-v2"
 // artifact; from_cgraph() replays it op by op against ggml tensors. llama.cpp is a BUILD-TIME
 // tool only and never enters the runtime -- the executor here links ggml alone.
 //
@@ -27,6 +27,27 @@ struct ggml_cgraph;
 
 namespace ov {
 namespace ggml_cgraph_loader {
+
+/// Producer metadata recorded in an "ov-cgraph-v2" artifact.
+struct ProducerInfo {
+    std::string project;
+    std::string commit;
+    std::string ggml_version;
+    std::string generator_commit;
+    std::map<std::string, std::string> flags;
+
+    std::string summary() const {
+        if (project.empty()) {
+            return "unknown producer";
+        }
+        std::string s = project + "@" + commit + " (ggml " + ggml_version;
+        if (!generator_commit.empty()) {
+            s += ", generator@" + generator_commit;
+        }
+        s += ")";
+        return s;
+    }
+};
 
 /// A GGUF model built into a ggml graph, ready to execute on a ggml backend.
 ///
@@ -93,6 +114,9 @@ public:
 
     /// KV slots the graph was built for. 0 if the source did not record it.
     size_t context_size() const;
+
+    /// Producer metadata recorded in the "ov-cgraph-v2" artifact.
+    const ProducerInfo& producer() const;
 
     /// Run one forward pass. Inputs must already be written via write_input().
     bool compute();

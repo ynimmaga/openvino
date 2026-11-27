@@ -1,7 +1,7 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
-// Rebuilds a ggml graph from a dumped llama.cpp cgraph artifact (format "ov-cgraph-v1").
+// Rebuilds a ggml graph from a dumped llama.cpp cgraph artifact (format "ov-cgraph-v2").
 //
 // This is the graph source for GgmlModel: it replays a topology llama.cpp described offline.
 // The executor and the public API (model.cpp) know nothing of llama.cpp -- so llama.cpp is a
@@ -769,17 +769,62 @@ struct Loader {
 
 namespace {
 
+ProducerInfo parse_producer(const json& doc, const std::string& cgraph_json) {
+    OPENVINO_ASSERT(doc.contains("producer") && doc["producer"].is_object(),
+                    "[GGML] cgraph artifact '", cgraph_json,
+                    "' is missing required 'producer' object (re-dump with the current ggml-cgraph-generator)");
+    const auto& p = doc["producer"];
+    auto req_str = [&](const char* field) -> std::string {
+        OPENVINO_ASSERT(p.contains(field) && p[field].is_string() && !p[field].get<std::string>().empty(),
+                        "[GGML] cgraph artifact '", cgraph_json,
+                        "' producer is missing required non-empty string field '", field, "'");
+        return p[field].get<std::string>();
+    };
+    ProducerInfo info;
+    info.project = req_str("project");
+    info.commit = req_str("commit");
+    info.ggml_version = req_str("ggml_version");
+    if (p.contains("generator_commit") && p["generator_commit"].is_string()) {
+        info.generator_commit = p["generator_commit"].get<std::string>();
+    }
+    if (p.contains("flags") && p["flags"].is_object()) {
+        for (const auto& [k, v] : p["flags"].items()) {
+            if (v.is_string()) {
+                info.flags[k] = v.get<std::string>();
+            }
+        }
+    }
+    return info;
+}
+
 json read_artifact(const std::string& cgraph_json) {
     std::ifstream f(cgraph_json);
     OPENVINO_ASSERT(f.good(), "[GGML] cannot open cgraph artifact: ", cgraph_json);
     json doc;
     f >> doc;
-    OPENVINO_ASSERT(doc.value("format", "") == "ov-cgraph-v1",
-                    "[GGML] unrecognised cgraph artifact format: ", doc.value("format", "<none>"));
+    const std::string fmt = doc.value("format", "<none>");
+    if (fmt == "ov-cgraph-v1") {
+        OPENVINO_THROW("[GGML] legacy cgraph artifact format 'ov-cgraph-v1' is no longer supported (", cgraph_json,
+                       "): re-dump the artifact with the current ggml-cgraph-generator to produce 'ov-cgraph-v2'");
+    }
+    OPENVINO_ASSERT(fmt == "ov-cgraph-v2",
+                    "[GGML] unrecognised cgraph artifact format '", fmt, "' in ", cgraph_json,
+                    " (expected 'ov-cgraph-v2')");
+    // Validate required producer metadata up front before allocating any backend buffers.
+    (void)parse_producer(doc, cgraph_json);
     return doc;
 }
 
-void build(GgmlModel::Impl& im, const json& doc) {
+void build(GgmlModel::Impl& im, const json& doc, const std::string& cgraph_json) {
+    im.producer = parse_producer(doc, cgraph_json);
+    const char* rv = ggml_version();
+    if (rv && rv[0] != '\0' && im.producer.ggml_version != rv) {
+        fprintf(stderr,
+                "[GGML] warning: artifact '%s' was produced with ggml %s (%s), "
+                "but this plugin links ggml %s; op or op_params mismatches may occur\n",
+                cgraph_json.c_str(), im.producer.ggml_version.c_str(),
+                im.producer.summary().c_str(), rv);
+    }
     // The runners address every attention mask with ONE slot space and the graph's n_kv stride.
     // That is sound while the masks agree on width: a dump made with llama.cpp's defaults gives
     // each n_kv, and a NO_FILL reference dump gives each the occupancy padded to 256. The
@@ -818,7 +863,7 @@ std::shared_ptr<GgmlModel> GgmlModel::from_cgraph(const std::string& cgraph_json
     auto& im = *model->m_impl;
     im.init_backend(backend_name);
     im.load_weights(gguf_path);
-    build(im, doc);
+    build(im, doc, cgraph_json);
     return model;
 }
 
@@ -830,7 +875,7 @@ std::shared_ptr<GgmlModel> GgmlModel::from_cgraph(const std::string& cgraph_json
     std::shared_ptr<GgmlModel> model(new GgmlModel());
     model->m_impl->fresh_caches = cache_mode == CacheMode::Fresh;
     model->m_impl->share_from(base, *base->m_impl);
-    build(*model->m_impl, doc);
+    build(*model->m_impl, doc, cgraph_json);
     return model;
 }
 

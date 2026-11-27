@@ -64,6 +64,7 @@ struct GgmlModel::Impl {
     ggml_cgraph* gf = nullptr;
     std::map<std::string, ggml_tensor*> wmap;  // gguf tensor name -> uploaded weight
     size_t n_kv = 0;  // baked into the graph shapes; 0 when unknown
+    ProducerInfo producer;
     // Sliding-window attention: input alias (self_kq_mask*) -> window; absent means full-causal.
     std::map<std::string, int> swa_window;
     /// Inputs whose value the artifact carries; written once after allocation.
@@ -234,7 +235,7 @@ struct GgmlModel::Impl {
         for (const auto& u : out.unsupported) {
             list += (list.empty() ? "" : ", ") + u;
         }
-        OPENVINO_THROW("[GGML] cannot translate: ", list);
+        OPENVINO_THROW("[GGML] cannot translate: ", list, " (artifact producer: ", producer.summary(), ")");
     }
 };
 

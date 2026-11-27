@@ -215,6 +215,10 @@ int GgmlModel::mask_window(const std::string& name) const {
     return it == m_impl->swa_window.end() ? 0 : it->second;
 }
 
+const ProducerInfo& GgmlModel::producer() const {
+    return m_impl->producer;
+}
+
 std::vector<std::string> GgmlModel::input_names() const {
     std::vector<std::string> names;
     names.reserve(m_impl->out.externals.size());
