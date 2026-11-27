@@ -49,6 +49,14 @@ struct ProducerInfo {
     }
 };
 
+/// A graph input leaf ("is_input": true, not embedded as a constant) that a runner did not claim.
+struct UnboundInputInfo {
+    std::string id;
+    std::string name;
+    std::vector<std::string> aliases;
+    int64_t ne[4] = {1, 1, 1, 1};
+};
+
 /// A GGUF model built into a ggml graph, ready to execute on a ggml backend.
 ///
 /// Owns the ggml contexts and the weight/graph buffers. `externals()` exposes the graph inputs
@@ -135,6 +143,10 @@ public:
 
     /// Names of the graph inputs and KV caches.
     std::vector<std::string> input_names() const;
+
+    /// Return every non-constant graph input leaf whose underlying tensor is not matched by any
+    /// name in `claimed_names` (checking both its raw ggml name and all exposed aliases).
+    std::vector<UnboundInputInfo> find_unbound_inputs(const std::set<std::string>& claimed_names) const;
 
     /// Vocabulary size, i.e. the length of one logits row.
     size_t logits_size() const;

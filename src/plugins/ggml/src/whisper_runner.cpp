@@ -33,6 +33,7 @@ WhisperEncoderRunner::WhisperEncoderRunner(std::shared_ptr<GgmlModel> model) : m
     OPENVINO_ASSERT(m_model->output_size() == m_n_ctx * m_n_state,
                     "[GGML] whisper encoder artifact must end at the encoder output; "
                     "dump it with SPLIT_CROSS=1");
+    validate_claimed_inputs(*m_model, {"mel"}, "WhisperEncoderRunner");
 }
 
 std::vector<PortDesc> WhisperEncoderRunner::inputs() const {
@@ -95,6 +96,10 @@ WhisperDecoderRunner::WhisperDecoderRunner(std::shared_ptr<GgmlModel> model,
         m_frames_padded = m_model->named_output_size(m_scores[0]) / m_n_head;
         OPENVINO_ASSERT(m_frames_padded >= m_n_audio_ctx, "[GGML] cross-attention scores cover too few frames");
     }
+    validate_claimed_inputs(*m_model,
+                            {"embd", "position", "inp_kv_idx", "KQ_mask", "cache_k_cross", "cache_v_cross"},
+                            "WhisperDecoderRunner");
+    validate_claimed_inputs(*m_cross, {"embd_enc"}, "WhisperDecoderRunner(cross)");
 }
 
 std::vector<PortDesc> WhisperDecoderRunner::inputs() const {

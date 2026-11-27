@@ -65,6 +65,14 @@ struct GgmlModel::Impl {
     std::map<std::string, ggml_tensor*> wmap;  // gguf tensor name -> uploaded weight
     size_t n_kv = 0;  // baked into the graph shapes; 0 when unknown
     ProducerInfo producer;
+    struct GraphInputRecord {
+        std::string id;
+        std::string name;
+        int64_t ne[4] = {1, 1, 1, 1};
+        ggml_tensor* tensor = nullptr;
+    };
+    /// Every non-constant "is_input" leaf in the artifact, for fail-fast unbound-input checks.
+    std::vector<GraphInputRecord> graph_inputs;
     // Sliding-window attention: input alias (self_kq_mask*) -> window; absent means full-causal.
     std::map<std::string, int> swa_window;
     /// Inputs whose value the artifact carries; written once after allocation.

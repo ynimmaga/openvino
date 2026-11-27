@@ -206,6 +206,14 @@ struct Loader {
             }
             if (l["is_input"].get<bool>()) {
                 ggml_set_input(t);
+                GgmlModel::Impl::GraphInputRecord rec;
+                rec.id = id;
+                rec.name = name;
+                for (int d = 0; d < 4; d++) {
+                    rec.ne[d] = ne[d];
+                }
+                rec.tensor = t;
+                im.graph_inputs.push_back(std::move(rec));
             } else if (l["has_buffer"].get<bool>() && name.rfind("cache_k", 0) != 0 && name.rfind("cache_v", 0) != 0) {
                 im.out.state_names.insert(name);
             }
@@ -642,10 +650,25 @@ struct Loader {
         // Newer llama.cpp names the token input itself; then it, not the first GET_ROWS, is the token input.
         std::string named_tokens_id;
         std::map<std::string, std::string> leaf_name;
+        std::map<std::string, std::string> view_root;  // node id -> underlying leaf id (through VIEWs)
         for (const auto& l : doc["leaves"]) {
-            leaf_name[l["id"].get<std::string>()] = l["name"].get<std::string>();
+            const std::string lid = l["id"].get<std::string>();
+            leaf_name[lid] = l["name"].get<std::string>();
+            view_root[lid] = lid;
             if (l["name"] == "inp_tokens" && l["is_input"].get<bool>()) {
-                named_tokens_id = l["id"].get<std::string>();
+                named_tokens_id = lid;
+            }
+        }
+        for (const auto& n : doc["nodes"]) {
+            const std::string op = n["op"];
+            if (op == "GGML_OP_VIEW" || op == "GGML_OP_RESHAPE") {
+                const std::string src = n.contains("view_src") && !n["view_src"].get<std::string>().empty()
+                                            ? n["view_src"].get<std::string>()
+                                            : (!n["inputs"].empty() ? n["inputs"][0].get<std::string>() : "");
+                auto it = view_root.find(src);
+                if (it != view_root.end()) {
+                    view_root[n["id"].get<std::string>()] = it->second;
+                }
             }
         }
         // Qwen3.8-Flash-Next's per-layer embedding rows come from an n-gram hash the host computes (an
@@ -692,6 +715,20 @@ struct Loader {
                     }
                 }
             } else if (op == "GGML_OP_GET_ROWS") {
+                // Recurrent-state row selection: GET_ROWS over a cache_r_*/cache_s_* leaf (possibly
+                // reshaped/viewed) takes the sequence-state copy index (named "rs_s_copy" in newer
+                // llama.cpp, auto-named "leaf_*" in older releases).
+                const auto src0_it = view_root.find(ins[0].get<std::string>());
+                const auto src1_it = view_root.find(ins[1].get<std::string>());
+                if (src0_it != view_root.end() && src1_it != view_root.end()) {
+                    const std::string& s0_name = leaf_name[src0_it->second];
+                    const std::string& idx_id = src1_it->second;
+                    if ((s0_name.rfind("cache_r_", 0) == 0 || s0_name.rfind("cache_s_", 0) == 0) &&
+                        by_id.count(idx_id) && !role.count(idx_id)) {
+                        role[idx_id] = "rs_s_copy";
+                        continue;
+                    }
+                }
                 // The first GET_ROWS over a weight (the token embedding) takes the tokens; one
                 // over activations selects which rows to emit logits for. Other lookups into
                 // weights (e.g. whisper's learned positional embedding) get no canonical name and

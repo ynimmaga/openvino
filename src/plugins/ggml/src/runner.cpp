@@ -106,5 +106,40 @@ RunnerResult make_runner(const std::filesystem::path& artifact, const RunnerConf
     OPENVINO_THROW("[GGML] unrecognized artifact ", artifact, ": no runner handles its inputs");
 }
 
+void validate_claimed_inputs(const ov::ggml_cgraph_loader::GgmlModel& model,
+                             const std::set<std::string>& claimed,
+                             const std::string& runner_name) {
+    const auto unbound = model.find_unbound_inputs(claimed);
+    if (unbound.empty()) {
+        return;
+    }
+    std::string detail;
+    for (const auto& u : unbound) {
+        if (!detail.empty()) {
+            detail += "; ";
+        }
+        detail += u.id + " (name='" + u.name + "', ne=[" + std::to_string(u.ne[0]) + "," +
+                  std::to_string(u.ne[1]) + "," + std::to_string(u.ne[2]) + "," +
+                  std::to_string(u.ne[3]) + "]";
+        if (!u.aliases.empty()) {
+            detail += ", aliases=";
+            for (size_t i = 0; i < u.aliases.size(); i++) {
+                if (i > 0) detail += "/";
+                detail += u.aliases[i];
+            }
+        }
+        detail += ")";
+    }
+    OPENVINO_THROW("[GGML] ",
+                   runner_name,
+                   " cannot bind ",
+                   unbound.size(),
+                   " graph input(s): ",
+                   detail,
+                   " [producer: ",
+                   model.producer().summary(),
+                   "]. The artifact may contain a new upstream input that this plugin does not handle yet.");
+}
+
 }  // namespace ggml_plugin
 }  // namespace ov

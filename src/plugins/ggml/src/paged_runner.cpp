@@ -43,6 +43,17 @@ PagedDecoderRunner::PagedDecoderRunner(std::shared_ptr<GgmlModel> model, const R
     OPENVINO_ASSERT(m_graphs.max_tokens() <= BLOCK_SIZE, "[GGML] paged decoder graphs take at most ", BLOCK_SIZE, " rows");
     OPENVINO_ASSERT(m_graphs.max_n_kv() >= 2 * BLOCK_SIZE, "[GGML] paged decoder: n_kv is too small");
     m_pool_blocks = m_graphs.max_n_kv() / BLOCK_SIZE - 1;  // block 0 holds the scratch slots
+
+    for (const auto& g : m_graphs.graphs()) {
+        std::set<std::string> claimed{"inp_pos", "inp_out_ids", "inp_attn_scale", "rs_s_copy"};
+        for (const auto& name : g.model->input_names()) {
+            if (starts_with(name, "inp_tokens") || starts_with(name, "inp_mixed") ||
+                starts_with(name, "inp_kv_idx") || is_mask_input(name)) {
+                claimed.insert(name);
+            }
+        }
+        validate_claimed_inputs(*g.model, claimed, "PagedDecoderRunner");
+    }
 }
 
 std::vector<PortDesc> PagedDecoderRunner::inputs() const {

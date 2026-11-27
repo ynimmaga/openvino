@@ -20,6 +20,7 @@ VisionRunner::VisionRunner(std::shared_ptr<GgmlModel> model) : m_model(std::move
     OPENVINO_ASSERT(m_px * m_px * 3 == m_model->input_size("inp_raw"), "[GGML] vision input is not a square RGB tile");
     m_hidden = m_model->logits_size();
     m_n_tokens = m_model->output_size() / m_hidden;
+    validate_claimed_inputs(*m_model, {"inp_raw"}, "VisionRunner");
 }
 
 std::vector<PortDesc> VisionRunner::inputs() const {
@@ -67,6 +68,7 @@ TokenEmbeddingsRunner::TokenEmbeddingsRunner(std::shared_ptr<GgmlModel> model) :
     if (m_model->gguf_meta_str_array("tokenizer.ggml.tokens", vocab)) {
         m_rows = vocab.size();
     }
+    validate_claimed_inputs(*m_model, {"inp_tokens"}, "TokenEmbeddingsRunner");
 }
 
 std::vector<PortDesc> TokenEmbeddingsRunner::inputs() const {

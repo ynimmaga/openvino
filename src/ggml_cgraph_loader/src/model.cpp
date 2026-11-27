@@ -228,6 +228,33 @@ std::vector<std::string> GgmlModel::input_names() const {
     return names;
 }
 
+std::vector<UnboundInputInfo> GgmlModel::find_unbound_inputs(const std::set<std::string>& claimed_names) const {
+    std::vector<UnboundInputInfo> unbound;
+    for (const auto& rec : m_impl->graph_inputs) {
+        bool bound = claimed_names.count(rec.name) > 0;
+        std::vector<std::string> aliases;
+        for (const auto& [alias, tensor] : m_impl->out.externals) {
+            if (tensor == rec.tensor) {
+                aliases.push_back(alias);
+                if (claimed_names.count(alias) > 0) {
+                    bound = true;
+                }
+            }
+        }
+        if (!bound) {
+            UnboundInputInfo info;
+            info.id = rec.id;
+            info.name = rec.name;
+            info.aliases = std::move(aliases);
+            for (int d = 0; d < 4; d++) {
+                info.ne[d] = rec.ne[d];
+            }
+            unbound.push_back(std::move(info));
+        }
+    }
+    return unbound;
+}
+
 size_t GgmlModel::logits_size() const {
     return static_cast<size_t>(m_impl->out.last->ne[0]);
 }

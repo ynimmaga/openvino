@@ -55,6 +55,14 @@ EncoderRunner::EncoderRunner(std::shared_ptr<GgmlModel> model, const RunnerConfi
         OPENVINO_ASSERT(m_per_token ? other.model->output_size() == other.tokens * m_out_per_seq
                                     : other.model->output_size() == m_out_per_seq,
                         "[GGML] encoder graphs disagree on the output size");
+        std::set<std::string> claimed{"inp_tokens", "pos_bucket_enc", "inp_pos", "out_ids", "self_kq_mask"};
+        for (const auto& name : other.model->input_names()) {
+            if (name != "self_kq_mask" && name != "pos_bucket_enc" &&
+                other.model->input_size(name) == other.tokens * other.tokens) {
+                claimed.insert(name);
+            }
+        }
+        validate_claimed_inputs(*other.model, claimed, "EncoderRunner");
     }
 }
 
