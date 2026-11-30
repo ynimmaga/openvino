@@ -82,8 +82,10 @@ std::array<int64_t, 4> parse_ne(const json& obj, const std::string& ctx) {
         OPENVINO_ASSERT(obj["ne"][d].is_number_integer(),
                         "[GGML] ", ctx, ": ne[", d, "] is not an integer");
         const int64_t v = obj["ne"][d].get<int64_t>();
-        OPENVINO_ASSERT(v > 0, "[GGML] ", ctx, ": ne[", d, "]=", v, " must be > 0");
-        OPENVINO_ASSERT(elems <= std::numeric_limits<int64_t>::max() / v,
+        // 0 is valid: llama.cpp's recurrent-state graph has zero-sized no-op views (state_zero,
+        // the extra-state copies) whenever there is nothing to clear or copy.
+        OPENVINO_ASSERT(v >= 0, "[GGML] ", ctx, ": ne[", d, "]=", v, " must be >= 0");
+        OPENVINO_ASSERT(v == 0 || elems <= std::numeric_limits<int64_t>::max() / v,
                         "[GGML] ", ctx, ": element count overflows int64");
         elems *= v;
         ne[d] = v;
