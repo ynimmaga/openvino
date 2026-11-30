@@ -52,22 +52,22 @@ ggml_type type_from_name(const std::string& n) {
     OPENVINO_THROW("[GGML] unknown tensor type in artifact: ", n);
 }
 
-// op_params is the raw ggml blob; each op owns its layout. Decoding lives here so exactly one
-// place knows it, mirroring how ggml itself writes the params.
-float f_param(const json& n, size_t i, float dflt = 0.0f) {
-    if (!n.contains("op_params") || n["op_params"].size() <= i) {
-        return dflt;
-    }
+// op_params is the raw ggml blob; each op owns its layout. ov-cgraph-v2 emits the full array
+// without trimming trailing zeros, so a genuine 0 is never substituted with a default.
+float f_param(const json& n, size_t i) {
+    OPENVINO_ASSERT(n.contains("op_params") && n["op_params"].is_array() && n["op_params"].size() > i,
+                    "[GGML] node ", n.value("id", "<unknown>"), " (", n.value("op", "<unknown>"),
+                    ") is missing op_params[", i, "] (re-dump with the current ggml-cgraph-generator)");
     const int32_t raw = n["op_params"][i].get<int32_t>();
     float f;
     std::memcpy(&f, &raw, sizeof(f));
     return f;
 }
 
-int32_t i_param(const json& n, size_t i, int32_t dflt = 0) {
-    if (!n.contains("op_params") || n["op_params"].size() <= i) {
-        return dflt;
-    }
+int32_t i_param(const json& n, size_t i) {
+    OPENVINO_ASSERT(n.contains("op_params") && n["op_params"].is_array() && n["op_params"].size() > i,
+                    "[GGML] node ", n.value("id", "<unknown>"), " (", n.value("op", "<unknown>"),
+                    ") is missing op_params[", i, "] (re-dump with the current ggml-cgraph-generator)");
     return n["op_params"][i].get<int32_t>();
 }
 
@@ -272,14 +272,14 @@ struct Loader {
             }
             return r;
         }
-        if (op == "GGML_OP_RMS_NORM")  return ggml_rms_norm(c, in(n, 0), f_param(n, 0, 1e-5f));
+        if (op == "GGML_OP_RMS_NORM")  return ggml_rms_norm(c, in(n, 0), f_param(n, 0));
         if (op == "GGML_OP_SCALE") {
             ggml_tensor* x = in(n, 0);
             if (x->type != GGML_TYPE_F32) {  // the CPU kernel scales F32 only; go through F32 and back
-                ggml_tensor* y = ggml_scale_bias(c, ggml_cast(c, x, GGML_TYPE_F32), f_param(n, 0, 0.0f), f_param(n, 1));
+                ggml_tensor* y = ggml_scale_bias(c, ggml_cast(c, x, GGML_TYPE_F32), f_param(n, 0), f_param(n, 1));
                 return ggml_cast(c, y, x->type);
             }
-            return ggml_scale_bias(c, x, f_param(n, 0, 0.0f), f_param(n, 1));
+            return ggml_scale_bias(c, x, f_param(n, 0), f_param(n, 1));
         }
         if (op == "GGML_OP_CONT") {
             // ggml_cont_2d/3d/4d make a tensor contiguous AND reshape it -- llama.cpp merges
@@ -299,8 +299,8 @@ struct Loader {
         // Vision towers: the patch embedding is a convolution, which ggml expresses as
         // im2col + mul_mat. src0 is the kernel, src1 the image.
         if (op == "GGML_OP_IM2COL") {
-            return ggml_im2col(c, in(n, 0), in(n, 1), i_param(n, 0, 1), i_param(n, 1, 1),
-                               i_param(n, 2), i_param(n, 3), i_param(n, 4, 1), i_param(n, 5, 1),
+            return ggml_im2col(c, in(n, 0), in(n, 1), i_param(n, 0), i_param(n, 1),
+                               i_param(n, 2), i_param(n, 3), i_param(n, 4), i_param(n, 5),
                                i_param(n, 6) != 0, type_from_name(n["type"]));
         }
         if (op == "GGML_OP_CPY") {
@@ -317,13 +317,13 @@ struct Loader {
             return ggml_cpy(c, in(n, 0), in(n, 1));
         }
         // LayerNorm. Encoder (BERT-family) models use this where decoders use RMS_NORM.
-        if (op == "GGML_OP_NORM")      return ggml_norm(c, in(n, 0), f_param(n, 0, 1e-5f));
+        if (op == "GGML_OP_NORM")      return ggml_norm(c, in(n, 0), f_param(n, 0));
         if (op == "GGML_OP_SOFT_MAX") {
             // Explicit (non-flash) attention passes a mask and a scale; a bare softmax has
             // neither. Encoders take this path because their attention is bidirectional.
             if (n["inputs"].size() > 1) {
                 if (f_param(n, 1) > 0.0f) im.alibi = true;
-                return ggml_soft_max_ext(c, in(n, 0), in(n, 1), f_param(n, 0, 1.0f),
+                return ggml_soft_max_ext(c, in(n, 0), in(n, 1), f_param(n, 0),
                                          f_param(n, 1));
             }
             return ggml_soft_max(c, in(n, 0));
@@ -364,9 +364,9 @@ struct Loader {
                     sections[k] = i_param(n, 11 + k);
                 }
                 ggml_tensor* rm = ggml_rope_multi(c, in(n, 0), in(n, 1), freq, i_param(n, 1), sections, mode,
-                                                  i_param(n, 4), f_param(n, 5, 10000.0f), f_param(n, 6, 1.0f),
-                                                  f_param(n, 7), f_param(n, 8, 1.0f), f_param(n, 9, 32.0f),
-                                                  f_param(n, 10, 1.0f));
+                                                  i_param(n, 4), f_param(n, 5), f_param(n, 6),
+                                                  f_param(n, 7), f_param(n, 8), f_param(n, 9),
+                                                  f_param(n, 10));
                 if (const int offs = i_param(n, 15)) {
                     ggml_rope_set_offset(rm, offs);
                 }
@@ -374,8 +374,8 @@ struct Loader {
             }
             ggml_tensor* r = ggml_rope_ext(c, in(n, 0), in(n, 1), freq,
                                            i_param(n, 1), mode, i_param(n, 4),
-                                           f_param(n, 5, 10000.0f), f_param(n, 6, 1.0f), f_param(n, 7),
-                                           f_param(n, 8, 1.0f), f_param(n, 9, 32.0f), f_param(n, 10, 1.0f));
+                                           f_param(n, 5), f_param(n, 6), f_param(n, 7),
+                                           f_param(n, 8), f_param(n, 9), f_param(n, 10));
             // params[15] = n_offs: the rotated dims start at this offset (MLA models rotate only the
             // trailing rope part of a [nope | rope] head).
             if (const int offs = i_param(n, 15)) {
@@ -388,7 +388,7 @@ struct Loader {
             if (f_param(n, 1) > 0.0f) im.alibi = true;
             ggml_tensor* r = ggml_flash_attn_ext(c, in(n, 0), in(n, 1), in(n, 2),
                                                  n["inputs"].size() > 3 ? in(n, 3) : nullptr,
-                                                 f_param(n, 0, 1.0f), f_param(n, 1),
+                                                 f_param(n, 0), f_param(n, 1),
                                                  f_param(n, 2));
             // The dumped graph records FA's output type; llama.cpp sets it explicitly and the
             // default does not always match.
@@ -520,7 +520,7 @@ struct Loader {
             }
             mixed = ggml_cont(c, ggml_permute(c, mixed, 1, 0, 2, 3));  // [hc, E, T]
             ggml_tensor* sum = ggml_reshape_2d(c, ggml_sum_rows(c, mixed), E, T);
-            const float scale = f_param(n, 0, 1.0f);
+            const float scale = f_param(n, 0);
             return scale == 1.0f ? sum : ggml_scale(c, sum, scale);
         }
         // recurrent kernels
