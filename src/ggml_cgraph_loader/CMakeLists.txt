@@ -27,7 +27,7 @@ target_include_directories(${TARGET_NAME}
     PRIVATE ${CMAKE_SOURCE_DIR}/thirdparty/json/nlohmann_json/single_include)
 
 target_link_libraries(${TARGET_NAME}
-    PRIVATE openvino::runtime openvino::core::dev openvino::util
+    PRIVATE openvino::runtime openvino::runtime::dev openvino::core::dev openvino::util
             ggml::ggml ggml::ggml-base)
 
 set_target_properties(${TARGET_NAME} PROPERTIES

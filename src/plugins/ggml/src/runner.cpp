@@ -5,6 +5,7 @@
 #include "runner.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <sstream>
 
 #include "decoder_runner.hpp"
@@ -14,9 +15,46 @@
 #include "vlm_runner.hpp"
 #include "whisper_runner.hpp"
 #include "openvino/core/except.hpp"
+#include "openvino/runtime/properties.hpp"
 
 namespace ov {
 namespace ggml_plugin {
+
+namespace {
+int parse_thread_count(const ov::Any& value, const char* key) {
+    int64_t n = 0;
+    if (value.is<int32_t>()) {
+        n = value.as<int32_t>();
+    } else if (value.is<int64_t>()) {
+        n = value.as<int64_t>();
+    } else if (value.is<uint32_t>()) {
+        n = static_cast<int64_t>(value.as<uint32_t>());
+    } else if (value.is<uint64_t>()) {
+        const uint64_t u = value.as<uint64_t>();
+        OPENVINO_ASSERT(u <= static_cast<uint64_t>(std::numeric_limits<int>::max()),
+                        "[GGML] ",
+                        key,
+                        " is out of range: ",
+                        u);
+        return static_cast<int>(u);
+    } else {
+        const std::string s = value.as<std::string>();
+        size_t pos = 0;
+        try {
+            n = std::stoll(s, &pos);
+        } catch (const std::exception&) {
+            OPENVINO_THROW("[GGML] invalid ", key, " value: '", s, "'");
+        }
+        OPENVINO_ASSERT(pos == s.size(), "[GGML] invalid ", key, " value: '", s, "'");
+    }
+    OPENVINO_ASSERT(n >= 0 && n <= std::numeric_limits<int>::max(),
+                    "[GGML] ",
+                    key,
+                    " must be >= 0 (0 = auto physical cores), got ",
+                    n);
+    return static_cast<int>(n);
+}
+}  // namespace
 
 RunnerConfig RunnerConfig::parse(const ov::AnyMap& properties) {
     RunnerConfig config;
@@ -32,6 +70,22 @@ RunnerConfig RunnerConfig::parse(const ov::AnyMap& properties) {
     }
     if (auto it = properties.find("GGML_CROSS"); it != properties.end()) {
         config.cross = it->second.as<std::string>();
+    }
+    const auto it_ov_threads = properties.find(ov::inference_num_threads.name());
+    const auto it_ggml_threads = properties.find("GGML_THREADS");
+    if (it_ov_threads != properties.end() && it_ggml_threads != properties.end()) {
+        const int ov_n = parse_thread_count(it_ov_threads->second, ov::inference_num_threads.name());
+        const int ggml_n = parse_thread_count(it_ggml_threads->second, "GGML_THREADS");
+        OPENVINO_ASSERT(ov_n == ggml_n,
+                        "[GGML] conflicting thread counts: INFERENCE_NUM_THREADS=",
+                        ov_n,
+                        " vs GGML_THREADS=",
+                        ggml_n);
+        config.n_threads = ggml_n;
+    } else if (it_ggml_threads != properties.end()) {
+        config.n_threads = parse_thread_count(it_ggml_threads->second, "GGML_THREADS");
+    } else if (it_ov_threads != properties.end()) {
+        config.n_threads = parse_thread_count(it_ov_threads->second, ov::inference_num_threads.name());
     }
     // "4:/path/decoder_b4.json;8:/path/decoder_b8.json"
     if (auto it = properties.find("GGML_BUCKETS"); it != properties.end()) {
@@ -55,7 +109,7 @@ RunnerResult make_runner(const std::filesystem::path& artifact, const RunnerConf
                          const std::shared_ptr<GgmlModel>& base) {
     OPENVINO_ASSERT(!config.weights.empty(), "[GGML] GGML_WEIGHTS (the .gguf with the model weights) is required");
     auto model = base ? GgmlModel::from_cgraph(artifact.string(), base, GgmlModel::CacheMode::Fresh)
-                      : GgmlModel::from_cgraph(artifact.string(), config.weights.string(), config.backend);
+                      : GgmlModel::from_cgraph(artifact.string(), config.weights.string(), config.backend, config.n_threads);
     const auto names = model->input_names();
     const auto has = [&](const char* name) {
         return std::find(names.begin(), names.end(), name) != names.end();

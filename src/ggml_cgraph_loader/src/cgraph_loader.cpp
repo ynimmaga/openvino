@@ -1052,11 +1052,12 @@ void build(GgmlModel::Impl& im, const json& doc, const std::string& cgraph_json)
 
 std::shared_ptr<GgmlModel> GgmlModel::from_cgraph(const std::string& cgraph_json,
                                                   const std::string& gguf_path,
-                                                  const std::string& backend_name) {
+                                                  const std::string& backend_name,
+                                                  int n_threads) {
     const json doc = read_artifact(cgraph_json);
     std::shared_ptr<GgmlModel> model(new GgmlModel());
     auto& im = *model->m_impl;
-    im.init_backend(backend_name);
+    im.init_backend(backend_name, n_threads);
     im.load_weights(gguf_path);
     build(im, doc, cgraph_json);
     return model;

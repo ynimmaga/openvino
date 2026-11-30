@@ -466,6 +466,10 @@ std::string GgmlModel::backend_name() const {
     return name;
 }
 
+int GgmlModel::n_threads() const {
+    return m_impl->n_threads;
+}
+
 std::vector<std::string> GgmlModel::output_names() const {
     std::vector<std::string> names;
     for (const auto& kv : m_impl->out.named_outputs) {
