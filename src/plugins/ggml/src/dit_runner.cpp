@@ -55,6 +55,11 @@ DitRunner::DitRunner(std::shared_ptr<GgmlModel> model, const RunnerConfig& confi
     m_channels = CHANNELS;
     m_context = CONTEXT;
     m_head_dim = HEAD_DIM;
+    for (const auto& g : m_graphs) {
+        validate_claimed_inputs(*g.model,
+                                {"dit_pe", "dit_mask_0", "dit_latent", "dit_context", "dit_timestep"},
+                                "DitRunner");
+    }
 }
 
 std::vector<PortDesc> DitRunner::inputs() const {

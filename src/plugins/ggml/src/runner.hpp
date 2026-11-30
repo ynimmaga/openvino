@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -80,6 +81,11 @@ struct RunnerResult {
 /// keeps its own KV caches (CacheMode::Fresh).
 RunnerResult make_runner(const std::filesystem::path& artifact, const RunnerConfig& config,
                          const std::shared_ptr<ov::ggml_cgraph_loader::GgmlModel>& base = nullptr);
+
+/// Fails fast if `model` declares any non-constant "is_input" leaf not matched by `claimed`.
+void validate_claimed_inputs(const ov::ggml_cgraph_loader::GgmlModel& model,
+                             const std::set<std::string>& claimed,
+                             const std::string& runner_name);
 
 }  // namespace ggml_plugin
 }  // namespace ov

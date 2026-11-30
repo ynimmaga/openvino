@@ -1,7 +1,7 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
-// Rebuilds a ggml graph from a dumped llama.cpp cgraph artifact (format "ov-cgraph-v1").
+// Rebuilds a ggml graph from a dumped llama.cpp cgraph artifact (format "ov-cgraph-v2").
 //
 // This is the graph source for GgmlModel: it replays a topology llama.cpp described offline.
 // The executor and the public API (model.cpp) know nothing of llama.cpp -- so llama.cpp is a
@@ -22,10 +22,12 @@
 // dimensions. A mismatch is rejected rather than silently producing nonsense.
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -52,23 +54,66 @@ ggml_type type_from_name(const std::string& n) {
     OPENVINO_THROW("[GGML] unknown tensor type in artifact: ", n);
 }
 
-// op_params is the raw ggml blob; each op owns its layout. Decoding lives here so exactly one
-// place knows it, mirroring how ggml itself writes the params.
-float f_param(const json& n, size_t i, float dflt = 0.0f) {
-    if (!n.contains("op_params") || n["op_params"].size() <= i) {
-        return dflt;
-    }
+// op_params is the raw ggml blob; each op owns its layout. ov-cgraph-v2 emits the full array
+// without trimming trailing zeros, so a genuine 0 is never substituted with a default.
+float f_param(const json& n, size_t i) {
+    OPENVINO_ASSERT(n.contains("op_params") && n["op_params"].is_array() && n["op_params"].size() > i,
+                    "[GGML] node ", n.value("id", "<unknown>"), " (", n.value("op", "<unknown>"),
+                    ") is missing op_params[", i, "] (re-dump with the current ggml-cgraph-generator)");
     const int32_t raw = n["op_params"][i].get<int32_t>();
     float f;
     std::memcpy(&f, &raw, sizeof(f));
     return f;
 }
 
-int32_t i_param(const json& n, size_t i, int32_t dflt = 0) {
-    if (!n.contains("op_params") || n["op_params"].size() <= i) {
-        return dflt;
-    }
+int32_t i_param(const json& n, size_t i) {
+    OPENVINO_ASSERT(n.contains("op_params") && n["op_params"].is_array() && n["op_params"].size() > i,
+                    "[GGML] node ", n.value("id", "<unknown>"), " (", n.value("op", "<unknown>"),
+                    ") is missing op_params[", i, "] (re-dump with the current ggml-cgraph-generator)");
     return n["op_params"][i].get<int32_t>();
+}
+
+std::array<int64_t, 4> parse_ne(const json& obj, const std::string& ctx) {
+    OPENVINO_ASSERT(obj.contains("ne") && obj["ne"].is_array() && obj["ne"].size() == 4,
+                    "[GGML] ", ctx, ": 'ne' must be a 4-element integer array");
+    std::array<int64_t, 4> ne{};
+    int64_t elems = 1;
+    for (int d = 0; d < 4; d++) {
+        OPENVINO_ASSERT(obj["ne"][d].is_number_integer(),
+                        "[GGML] ", ctx, ": ne[", d, "] is not an integer");
+        const int64_t v = obj["ne"][d].get<int64_t>();
+        OPENVINO_ASSERT(v > 0, "[GGML] ", ctx, ": ne[", d, "]=", v, " must be > 0");
+        OPENVINO_ASSERT(elems <= std::numeric_limits<int64_t>::max() / v,
+                        "[GGML] ", ctx, ": element count overflows int64");
+        elems *= v;
+        ne[d] = v;
+    }
+    return ne;
+}
+
+std::array<size_t, 4> parse_nb(const json& obj, const std::string& ctx) {
+    OPENVINO_ASSERT(obj.contains("nb") && obj["nb"].is_array() && obj["nb"].size() == 4,
+                    "[GGML] ", ctx, ": 'nb' must be a 4-element integer array");
+    std::array<size_t, 4> nb{};
+    for (int d = 0; d < 4; d++) {
+        OPENVINO_ASSERT(obj["nb"][d].is_number_integer(),
+                        "[GGML] ", ctx, ": nb[", d, "] is not an integer");
+        const int64_t v = obj["nb"][d].get<int64_t>();
+        OPENVINO_ASSERT(v >= 0, "[GGML] ", ctx, ": nb[", d, "]=", v, " must be >= 0");
+        nb[d] = static_cast<size_t>(v);
+    }
+    return nb;
+}
+
+int64_t ne_elements(const std::array<int64_t, 4>& ne) {
+    return ne[0] * ne[1] * ne[2] * ne[3];
+}
+
+void check_block_aligned(ggml_type type, int64_t ne0, const std::string& ctx) {
+    const int64_t blk = ggml_blck_size(type);
+    OPENVINO_ASSERT(blk > 0 && ne0 % blk == 0,
+                    "[GGML] ", ctx, ": ne[0]=", ne0, " is not divisible by block size ", blk,
+                    " for type ", ggml_type_name(type));
 }
 
 std::vector<uint8_t> from_base64(const std::string& in) {
@@ -142,8 +187,25 @@ struct Loader {
     void build_leaves(const json& doc) {
         const auto& weights = doc["weights"];
         for (const auto& l : doc["leaves"]) {
+            OPENVINO_ASSERT(l.is_object() && l.contains("id") && l["id"].is_string(),
+                            "[GGML] malformed leaf entry: missing string 'id'");
             const std::string id = l["id"];
+            const std::string lctx = "leaf '" + id + "'";
+            OPENVINO_ASSERT(l.contains("name") && l["name"].is_string(),
+                            "[GGML] ", lctx, ": missing string 'name'");
+            OPENVINO_ASSERT(l.contains("type") && l["type"].is_string(),
+                            "[GGML] ", lctx, ": missing string 'type'");
+            OPENVINO_ASSERT(l.contains("is_input") && l["is_input"].is_boolean(),
+                            "[GGML] ", lctx, ": missing boolean 'is_input'");
+            OPENVINO_ASSERT(l.contains("has_buffer") && l["has_buffer"].is_boolean(),
+                            "[GGML] ", lctx, ": missing boolean 'has_buffer'");
+            const auto ne = parse_ne(l, lctx);
+            const ggml_type ltype = type_from_name(l["type"]);
+            check_block_aligned(ltype, ne[0], lctx);
             if (weights.contains(id)) {
+                OPENVINO_ASSERT(weights[id].is_object() && weights[id].contains("gguf_name") &&
+                                    weights[id]["gguf_name"].is_string(),
+                                "[GGML] ", lctx, ": malformed weights entry (missing string 'gguf_name')");
                 const std::string gname = weights[id]["gguf_name"];
                 auto w = im.wmap.find(gname);
                 if (w == im.wmap.end()) {
@@ -162,8 +224,7 @@ struct Loader {
                 if (w == im.wmap.end() && gname.rfind("leaf_", 0) == 0) {
                     // An unnamed buffer-backed leaf is a scratch tensor llama.cpp allocated, e.g. the shape
                     // template of a GGML_OP_FILL, whose contents the op never reads: zeros do.
-                    const auto lne = l["ne"].get<std::vector<int64_t>>();
-                    ggml_tensor* t = ggml_new_tensor_4d(im.ctx_ext, type_from_name(l["type"]), lne[0], lne[1], lne[2], lne[3]);
+                    ggml_tensor* t = ggml_new_tensor_4d(im.ctx_ext, ltype, ne[0], ne[1], ne[2], ne[3]);
                     ggml_set_name(t, gname.c_str());
                     im.constants.emplace_back(t, std::vector<uint8_t>(ggml_nbytes(t), 0));
                     by_id[id] = t;
@@ -175,24 +236,23 @@ struct Loader {
                 ggml_tensor* wt = w->second;
                 // llama.cpp may give a weight a different shape than the file stores (a [n_embd * hc] vector
                 // used as [n_embd, hc]); the artifact records the shape the graph used.
-                const auto lne = l["ne"].get<std::vector<int64_t>>();
-                if (lne.size() == 4 && (wt->ne[0] != lne[0] || wt->ne[1] != lne[1] || wt->ne[2] != lne[2] || wt->ne[3] != lne[3]) &&
-                    ggml_nelements(wt) == lne[0] * lne[1] * lne[2] * lne[3] && ggml_is_contiguous(wt)) {
-                    wt = ggml_reshape_4d(im.ctx_g, wt, lne[0], lne[1], lne[2], lne[3]);
+                if ((wt->ne[0] != ne[0] || wt->ne[1] != ne[1] || wt->ne[2] != ne[2] || wt->ne[3] != ne[3]) &&
+                    ggml_nelements(wt) == ne_elements(ne) && ggml_is_contiguous(wt)) {
+                    check_block_aligned(wt->type, ne[0], lctx);
+                    wt = ggml_reshape_4d(im.ctx_g, wt, ne[0], ne[1], ne[2], ne[3]);
                 }
                 by_id[id] = wt;
                 continue;
             }
-            const auto ne = l["ne"].get<std::vector<int64_t>>();
             const std::string name = l["name"];
-            if (ggml_tensor* shared = base_cache(name, type_from_name(l["type"]), ne)) {
+            const std::vector<int64_t> ne_vec(ne.begin(), ne.end());
+            if (ggml_tensor* shared = base_cache(name, ltype, ne_vec)) {
                 by_id[id] = shared;
                 im.shared_caches.insert(shared);
                 im.out.externals[name] = shared;
                 continue;
             }
-            ggml_tensor* t = ggml_new_tensor_4d(im.ctx_ext, type_from_name(l["type"]), ne[0], ne[1],
-                                                ne[2], ne[3]);
+            ggml_tensor* t = ggml_new_tensor_4d(im.ctx_ext, ltype, ne[0], ne[1], ne[2], ne[3]);
             ggml_set_name(t, name.c_str());
             by_id[id] = t;
             // A constant input carries its value in the artifact (e.g. llama.cpp's KV-cache
@@ -206,6 +266,14 @@ struct Loader {
             }
             if (l["is_input"].get<bool>()) {
                 ggml_set_input(t);
+                GgmlModel::Impl::GraphInputRecord rec;
+                rec.id = id;
+                rec.name = name;
+                for (int d = 0; d < 4; d++) {
+                    rec.ne[d] = ne[d];
+                }
+                rec.tensor = t;
+                im.graph_inputs.push_back(std::move(rec));
             } else if (l["has_buffer"].get<bool>() && name.rfind("cache_k", 0) != 0 && name.rfind("cache_v", 0) != 0) {
                 im.out.state_names.insert(name);
             }
@@ -218,11 +286,41 @@ struct Loader {
     // (view_src, offset, ne, nb) that was recorded -- one path for four op types, and it cannot
     // disagree with the original because it IS the original metadata.
     ggml_tensor* rebuild_view(const json& n) {
+        const std::string ctx = "node '" + n["id"].get<std::string>() + "' (" + n["op"].get<std::string>() + ")";
+        OPENVINO_ASSERT(n.contains("view_src") && n["view_src"].is_string(),
+                        "[GGML] ", ctx, ": missing string 'view_src'");
+        OPENVINO_ASSERT(n.contains("view_offs") && n["view_offs"].is_number_integer(),
+                        "[GGML] ", ctx, ": missing integer 'view_offs'");
+        const int64_t raw_offs = n["view_offs"].get<int64_t>();
+        OPENVINO_ASSERT(raw_offs >= 0, "[GGML] ", ctx, ": view_offs=", raw_offs, " must be >= 0");
+        const size_t view_offs = static_cast<size_t>(raw_offs);
+
         ggml_tensor* src = get(n["view_src"].get<std::string>());
-        const auto ne = n["ne"].get<std::vector<int64_t>>();
-        const auto nb = n["nb"].get<std::vector<size_t>>();
+        const auto ne = parse_ne(n, ctx);
+        const auto nb = parse_nb(n, ctx);
+        check_block_aligned(src->type, ne[0], ctx);
+
+        // Mirror ggml_new_tensor_impl's bounds check so malformed views throw instead of aborting.
+        const ggml_tensor* base = src->view_src ? src->view_src : src;
+        const size_t base_offs = src->view_src ? src->view_offs : 0;
+        OPENVINO_ASSERT(view_offs <= std::numeric_limits<size_t>::max() - base_offs,
+                        "[GGML] ", ctx, ": view_offs overflows size_t");
+        const size_t abs_offs = view_offs + base_offs;
+        const size_t row_bytes = ggml_row_size(src->type, ne[0]);
+        size_t data_size = row_bytes;
+        for (int d = 1; d < 4; d++) {
+            const size_t dim = static_cast<size_t>(ne[d]);
+            OPENVINO_ASSERT(dim == 0 || data_size <= std::numeric_limits<size_t>::max() / dim,
+                            "[GGML] ", ctx, ": view byte size overflows size_t");
+            data_size *= dim;
+        }
+        const size_t base_bytes = ggml_nbytes(base);
+        OPENVINO_ASSERT(data_size == 0 || (abs_offs <= base_bytes && data_size <= base_bytes - abs_offs),
+                        "[GGML] ", ctx, ": view range [", abs_offs, ", +", data_size,
+                        ") exceeds source tensor size ", base_bytes);
+
         ggml_tensor* t = ggml_view_4d(im.ctx_g, src, ne[0], ne[1], ne[2], ne[3], nb[1], nb[2],
-                                      nb[3], n["view_offs"].get<size_t>());
+                                      nb[3], view_offs);
         // ggml_view_4d derives nb[0] from the type; a permuted or transposed view has a different
         // nb[0], so restore all four verbatim.
         for (int i = 0; i < 4; i++) {
@@ -240,7 +338,13 @@ struct Loader {
         const std::string op = n["op"];
         ggml_context* c = im.ctx_g;
 
-        if (op == "GGML_OP_GET_ROWS")  return ggml_get_rows(c, in(n, 0), in(n, 1));
+        if (op == "GGML_OP_GET_ROWS") {
+            ggml_tensor* a = in(n, 0);
+            ggml_tensor* b = in(n, 1);
+            OPENVINO_ASSERT(b->type == GGML_TYPE_I32 && a->ne[2] == b->ne[1] && a->ne[3] == b->ne[2] && b->ne[3] == 1,
+                            "[GGML] GET_ROWS '", n["id"].get<std::string>(), "': incompatible operand shapes/types");
+            return ggml_get_rows(c, a, b);
+        }
         if (op == "GGML_OP_MUL") {
             ggml_tensor* a = in(n, 0);
             ggml_tensor* b = operand(c, in(n, 1));
@@ -249,13 +353,25 @@ struct Loader {
                             a->ne[2], ",", a->ne[3], "] (artifact recorded ", n["input_ne"].dump(), ")");
             return ggml_mul(c, a, b);
         }
-        if (op == "GGML_OP_ADD")       return ggml_add(c, in(n, 0), operand(c, in(n, 1)));
+        if (op == "GGML_OP_ADD") {
+            ggml_tensor* a = in(n, 0);
+            ggml_tensor* b = operand(c, in(n, 1));
+            OPENVINO_ASSERT(ggml_can_repeat(b, a), "[GGML] ADD '", n["id"].get<std::string>(),
+                            "': rhs cannot broadcast into lhs");
+            return ggml_add(c, a, b);
+        }
         if (op == "GGML_OP_MUL_MAT") {
+            ggml_tensor* a = in(n, 0);
+            ggml_tensor* b = in(n, 1);
+            OPENVINO_ASSERT(a->ne[0] == b->ne[0] && b->ne[2] % a->ne[2] == 0 && b->ne[3] % a->ne[3] == 0,
+                            "[GGML] MUL_MAT '", n["id"].get<std::string>(),
+                            "': incompatible operand shapes [", a->ne[0], ",", a->ne[1], ",", a->ne[2], ",", a->ne[3],
+                            "] x [", b->ne[0], ",", b->ne[1], ",", b->ne[2], ",", b->ne[3], "]");
             // op_params: [0] precision, [1] hint. The hint matters: llama.cpp marks its quantized-KV
             // Hadamard rotations SRC0_IS_HADAMARD, which backends run as a fast Walsh-Hadamard
             // transform. That is the same math but rounds differently from a dense matmul, enough to
             // move values across quantization steps once they are stored in a q8_0/q4_0 cache.
-            ggml_tensor* r = ggml_mul_mat(c, in(n, 0), in(n, 1));
+            ggml_tensor* r = ggml_mul_mat(c, a, b);
             if (const int32_t prec = i_param(n, 0)) {
                 ggml_mul_mat_set_prec(r, static_cast<ggml_prec>(prec));
             }
@@ -264,35 +380,56 @@ struct Loader {
             }
             return r;
         }
-        if (op == "GGML_OP_RMS_NORM")  return ggml_rms_norm(c, in(n, 0), f_param(n, 0, 1e-5f));
+        if (op == "GGML_OP_RMS_NORM")  return ggml_rms_norm(c, in(n, 0), f_param(n, 0));
         if (op == "GGML_OP_SCALE") {
             ggml_tensor* x = in(n, 0);
             if (x->type != GGML_TYPE_F32) {  // the CPU kernel scales F32 only; go through F32 and back
-                ggml_tensor* y = ggml_scale_bias(c, ggml_cast(c, x, GGML_TYPE_F32), f_param(n, 0, 0.0f), f_param(n, 1));
+                ggml_tensor* y = ggml_scale_bias(c, ggml_cast(c, x, GGML_TYPE_F32), f_param(n, 0), f_param(n, 1));
                 return ggml_cast(c, y, x->type);
             }
-            return ggml_scale_bias(c, x, f_param(n, 0, 0.0f), f_param(n, 1));
+            return ggml_scale_bias(c, x, f_param(n, 0), f_param(n, 1));
         }
         if (op == "GGML_OP_CONT") {
             // ggml_cont_2d/3d/4d make a tensor contiguous AND reshape it -- llama.cpp merges
             // attention heads that way (12 heads x 32 -> 384). Plain ggml_cont would keep the
             // source shape, so use the shape the artifact recorded.
-            const auto ne = n["ne"].get<std::vector<int64_t>>();
-            return ggml_cont_4d(c, in(n, 0), ne[0], ne[1], ne[2], ne[3]);
+            const auto ne = parse_ne(n, "CONT '" + n["id"].get<std::string>() + "'");
+            ggml_tensor* a = in(n, 0);
+            OPENVINO_ASSERT(ggml_nelements(a) == ne_elements(ne),
+                            "[GGML] CONT '", n["id"].get<std::string>(), "': element count mismatch");
+            return ggml_cont_4d(c, a, ne[0], ne[1], ne[2], ne[3]);
         }
         if (op == "GGML_OP_SILU")      return ggml_silu(c, in(n, 0));
         // Vision towers prepend a class embedding to the patch embeddings. op_params[0] = dim.
-        if (op == "GGML_OP_CONCAT")    return ggml_concat(c, in(n, 0), in(n, 1), i_param(n, 0));
+        if (op == "GGML_OP_CONCAT") {
+            ggml_tensor* a = in(n, 0);
+            ggml_tensor* b = in(n, 1);
+            const int dim = i_param(n, 0);
+            OPENVINO_ASSERT(dim >= 0 && dim < 4, "[GGML] CONCAT '", n["id"].get<std::string>(), "': invalid dim ", dim);
+            for (int d = 0; d < 4; d++) {
+                if (d != dim) {
+                    OPENVINO_ASSERT(a->ne[d] == b->ne[d],
+                                    "[GGML] CONCAT '", n["id"].get<std::string>(), "': mismatch on non-concat dim ", d);
+                }
+            }
+            return ggml_concat(c, a, b, dim);
+        }
         if (op == "GGML_OP_REPEAT") {
             // ggml_repeat keeps only its source; the target shape is the recorded output shape.
-            const auto ne = n["ne"].get<std::vector<int64_t>>();
-            return ggml_repeat_4d(c, in(n, 0), ne[0], ne[1], ne[2], ne[3]);
+            const auto ne = parse_ne(n, "REPEAT '" + n["id"].get<std::string>() + "'");
+            ggml_tensor* a = in(n, 0);
+            for (int d = 0; d < 4; d++) {
+                OPENVINO_ASSERT(ne[d] % a->ne[d] == 0,
+                                "[GGML] REPEAT '", n["id"].get<std::string>(), "': target ne[", d, "]=", ne[d],
+                                " not divisible by source ne[", d, "]=", a->ne[d]);
+            }
+            return ggml_repeat_4d(c, a, ne[0], ne[1], ne[2], ne[3]);
         }
         // Vision towers: the patch embedding is a convolution, which ggml expresses as
         // im2col + mul_mat. src0 is the kernel, src1 the image.
         if (op == "GGML_OP_IM2COL") {
-            return ggml_im2col(c, in(n, 0), in(n, 1), i_param(n, 0, 1), i_param(n, 1, 1),
-                               i_param(n, 2), i_param(n, 3), i_param(n, 4, 1), i_param(n, 5, 1),
+            return ggml_im2col(c, in(n, 0), in(n, 1), i_param(n, 0), i_param(n, 1),
+                               i_param(n, 2), i_param(n, 3), i_param(n, 4), i_param(n, 5),
                                i_param(n, 6) != 0, type_from_name(n["type"]));
         }
         if (op == "GGML_OP_CPY") {
@@ -306,16 +443,20 @@ struct Loader {
             if (dst_id == n["id"].get<std::string>()) {
                 return ggml_cast(c, in(n, 0), type_from_name(n["type"]));
             }
-            return ggml_cpy(c, in(n, 0), in(n, 1));
+            ggml_tensor* a = in(n, 0);
+            ggml_tensor* b = in(n, 1);
+            OPENVINO_ASSERT(ggml_nelements(a) == ggml_nelements(b),
+                            "[GGML] CPY '", n["id"].get<std::string>(), "': element count mismatch");
+            return ggml_cpy(c, a, b);
         }
         // LayerNorm. Encoder (BERT-family) models use this where decoders use RMS_NORM.
-        if (op == "GGML_OP_NORM")      return ggml_norm(c, in(n, 0), f_param(n, 0, 1e-5f));
+        if (op == "GGML_OP_NORM")      return ggml_norm(c, in(n, 0), f_param(n, 0));
         if (op == "GGML_OP_SOFT_MAX") {
             // Explicit (non-flash) attention passes a mask and a scale; a bare softmax has
             // neither. Encoders take this path because their attention is bidirectional.
             if (n["inputs"].size() > 1) {
                 if (f_param(n, 1) > 0.0f) im.alibi = true;
-                return ggml_soft_max_ext(c, in(n, 0), in(n, 1), f_param(n, 0, 1.0f),
+                return ggml_soft_max_ext(c, in(n, 0), in(n, 1), f_param(n, 0),
                                          f_param(n, 1));
             }
             return ggml_soft_max(c, in(n, 0));
@@ -331,7 +472,14 @@ struct Loader {
         if (op == "GGML_OP_SET_ROWS") {
             // src order is (values, indices, dst) -- see ggml.c, where the comment calls it
             // "weird due to legacy reasons". dst is also the view_src of the result.
-            return ggml_set_rows(c, in(n, 2), in(n, 0), in(n, 1));
+            ggml_tensor* src = in(n, 0);
+            ggml_tensor* idx = in(n, 1);
+            ggml_tensor* dst = in(n, 2);
+            OPENVINO_ASSERT(idx->type == GGML_TYPE_I64 && src->ne[0] == dst->ne[0] &&
+                                src->ne[2] == dst->ne[2] && src->ne[3] == dst->ne[3] &&
+                                src->ne[1] == idx->ne[0],
+                            "[GGML] SET_ROWS '", n["id"].get<std::string>(), "': incompatible operand shapes/types");
+            return ggml_set_rows(c, dst, src, idx);
         }
         if (op == "GGML_GLU_OP_SWIGLU" || op == "GGML_GLU_OP_GEGLU") {
             ggml_tensor* a = in(n, 0);
@@ -356,9 +504,9 @@ struct Loader {
                     sections[k] = i_param(n, 11 + k);
                 }
                 ggml_tensor* rm = ggml_rope_multi(c, in(n, 0), in(n, 1), freq, i_param(n, 1), sections, mode,
-                                                  i_param(n, 4), f_param(n, 5, 10000.0f), f_param(n, 6, 1.0f),
-                                                  f_param(n, 7), f_param(n, 8, 1.0f), f_param(n, 9, 32.0f),
-                                                  f_param(n, 10, 1.0f));
+                                                  i_param(n, 4), f_param(n, 5), f_param(n, 6),
+                                                  f_param(n, 7), f_param(n, 8), f_param(n, 9),
+                                                  f_param(n, 10));
                 if (const int offs = i_param(n, 15)) {
                     ggml_rope_set_offset(rm, offs);
                 }
@@ -366,8 +514,8 @@ struct Loader {
             }
             ggml_tensor* r = ggml_rope_ext(c, in(n, 0), in(n, 1), freq,
                                            i_param(n, 1), mode, i_param(n, 4),
-                                           f_param(n, 5, 10000.0f), f_param(n, 6, 1.0f), f_param(n, 7),
-                                           f_param(n, 8, 1.0f), f_param(n, 9, 32.0f), f_param(n, 10, 1.0f));
+                                           f_param(n, 5), f_param(n, 6), f_param(n, 7),
+                                           f_param(n, 8), f_param(n, 9), f_param(n, 10));
             // params[15] = n_offs: the rotated dims start at this offset (MLA models rotate only the
             // trailing rope part of a [nope | rope] head).
             if (const int offs = i_param(n, 15)) {
@@ -380,7 +528,7 @@ struct Loader {
             if (f_param(n, 1) > 0.0f) im.alibi = true;
             ggml_tensor* r = ggml_flash_attn_ext(c, in(n, 0), in(n, 1), in(n, 2),
                                                  n["inputs"].size() > 3 ? in(n, 3) : nullptr,
-                                                 f_param(n, 0, 1.0f), f_param(n, 1),
+                                                 f_param(n, 0), f_param(n, 1),
                                                  f_param(n, 2));
             // The dumped graph records FA's output type; llama.cpp sets it explicitly and the
             // default does not always match.
@@ -512,7 +660,7 @@ struct Loader {
             }
             mixed = ggml_cont(c, ggml_permute(c, mixed, 1, 0, 2, 3));  // [hc, E, T]
             ggml_tensor* sum = ggml_reshape_2d(c, ggml_sum_rows(c, mixed), E, T);
-            const float scale = f_param(n, 0, 1.0f);
+            const float scale = f_param(n, 0);
             return scale == 1.0f ? sum : ggml_scale(c, sum, scale);
         }
         // recurrent kernels
@@ -587,8 +735,14 @@ struct Loader {
 
     void build_nodes(const json& doc) {
         for (const auto& n : doc["nodes"]) {
+            OPENVINO_ASSERT(n.is_object() && n.contains("id") && n["id"].is_string() &&
+                                n.contains("op") && n["op"].is_string() &&
+                                n.contains("name") && n["name"].is_string() &&
+                                n.contains("inputs") && n["inputs"].is_array(),
+                            "[GGML] malformed node entry in artifact");
             const std::string id = n["id"];
             const std::string op = n["op"];
+            const auto want = parse_ne(n, "node '" + id + "' (" + op + ")");
             ggml_tensor* t = nullptr;
 
             // Only the metadata-only ops take the view shortcut. Real ops can carry a view_src
@@ -609,7 +763,6 @@ struct Loader {
             // The artifact records what llama.cpp actually produced, so any divergence here is
             // a reconstruction bug -- catch it at the node that caused it rather than letting a
             // downstream op assert on operands whose provenance is no longer obvious.
-            const auto want = n["ne"].get<std::vector<int64_t>>();
             for (int d = 0; d < 4; d++) {
                 OPENVINO_ASSERT(t->ne[d] == want[d],
                                 "[GGML] rebuilt node '", id, "' (", op, ") has ne[", d, "]=",
@@ -642,10 +795,25 @@ struct Loader {
         // Newer llama.cpp names the token input itself; then it, not the first GET_ROWS, is the token input.
         std::string named_tokens_id;
         std::map<std::string, std::string> leaf_name;
+        std::map<std::string, std::string> view_root;  // node id -> underlying leaf id (through VIEWs)
         for (const auto& l : doc["leaves"]) {
-            leaf_name[l["id"].get<std::string>()] = l["name"].get<std::string>();
+            const std::string lid = l["id"].get<std::string>();
+            leaf_name[lid] = l["name"].get<std::string>();
+            view_root[lid] = lid;
             if (l["name"] == "inp_tokens" && l["is_input"].get<bool>()) {
-                named_tokens_id = l["id"].get<std::string>();
+                named_tokens_id = lid;
+            }
+        }
+        for (const auto& n : doc["nodes"]) {
+            const std::string op = n["op"];
+            if (op == "GGML_OP_VIEW" || op == "GGML_OP_RESHAPE") {
+                const std::string src = n.contains("view_src") && !n["view_src"].get<std::string>().empty()
+                                            ? n["view_src"].get<std::string>()
+                                            : (!n["inputs"].empty() ? n["inputs"][0].get<std::string>() : "");
+                auto it = view_root.find(src);
+                if (it != view_root.end()) {
+                    view_root[n["id"].get<std::string>()] = it->second;
+                }
             }
         }
         // Qwen3.8-Flash-Next's per-layer embedding rows come from an n-gram hash the host computes (an
@@ -692,6 +860,20 @@ struct Loader {
                     }
                 }
             } else if (op == "GGML_OP_GET_ROWS") {
+                // Recurrent-state row selection: GET_ROWS over a cache_r_*/cache_s_* leaf (possibly
+                // reshaped/viewed) takes the sequence-state copy index (named "rs_s_copy" in newer
+                // llama.cpp, auto-named "leaf_*" in older releases).
+                const auto src0_it = view_root.find(ins[0].get<std::string>());
+                const auto src1_it = view_root.find(ins[1].get<std::string>());
+                if (src0_it != view_root.end() && src1_it != view_root.end()) {
+                    const std::string& s0_name = leaf_name[src0_it->second];
+                    const std::string& idx_id = src1_it->second;
+                    if ((s0_name.rfind("cache_r_", 0) == 0 || s0_name.rfind("cache_s_", 0) == 0) &&
+                        by_id.count(idx_id) && !role.count(idx_id)) {
+                        role[idx_id] = "rs_s_copy";
+                        continue;
+                    }
+                }
                 // The first GET_ROWS over a weight (the token embedding) takes the tokens; one
                 // over activations selects which rows to emit logits for. Other lookups into
                 // weights (e.g. whisper's learned positional embedding) get no canonical name and
@@ -769,17 +951,73 @@ struct Loader {
 
 namespace {
 
+ProducerInfo parse_producer(const json& doc, const std::string& cgraph_json) {
+    OPENVINO_ASSERT(doc.contains("producer") && doc["producer"].is_object(),
+                    "[GGML] cgraph artifact '", cgraph_json,
+                    "' is missing required 'producer' object (re-dump with the current ggml-cgraph-generator)");
+    const auto& p = doc["producer"];
+    auto req_str = [&](const char* field) -> std::string {
+        OPENVINO_ASSERT(p.contains(field) && p[field].is_string() && !p[field].get<std::string>().empty(),
+                        "[GGML] cgraph artifact '", cgraph_json,
+                        "' producer is missing required non-empty string field '", field, "'");
+        return p[field].get<std::string>();
+    };
+    ProducerInfo info;
+    info.project = req_str("project");
+    info.commit = req_str("commit");
+    info.ggml_version = req_str("ggml_version");
+    if (p.contains("generator_commit") && p["generator_commit"].is_string()) {
+        info.generator_commit = p["generator_commit"].get<std::string>();
+    }
+    if (p.contains("flags") && p["flags"].is_object()) {
+        for (const auto& [k, v] : p["flags"].items()) {
+            if (v.is_string()) {
+                info.flags[k] = v.get<std::string>();
+            }
+        }
+    }
+    return info;
+}
+
 json read_artifact(const std::string& cgraph_json) {
     std::ifstream f(cgraph_json);
     OPENVINO_ASSERT(f.good(), "[GGML] cannot open cgraph artifact: ", cgraph_json);
     json doc;
-    f >> doc;
-    OPENVINO_ASSERT(doc.value("format", "") == "ov-cgraph-v1",
-                    "[GGML] unrecognised cgraph artifact format: ", doc.value("format", "<none>"));
+    try {
+        f >> doc;
+    } catch (const json::exception& e) {
+        OPENVINO_THROW("[GGML] malformed JSON in cgraph artifact '", cgraph_json, "': ", e.what());
+    }
+    OPENVINO_ASSERT(doc.is_object(), "[GGML] cgraph artifact '", cgraph_json, "' root must be a JSON object");
+    const std::string fmt = doc.value("format", "<none>");
+    if (fmt == "ov-cgraph-v1") {
+        OPENVINO_THROW("[GGML] legacy cgraph artifact format 'ov-cgraph-v1' is no longer supported (", cgraph_json,
+                       "): re-dump the artifact with the current ggml-cgraph-generator to produce 'ov-cgraph-v2'");
+    }
+    OPENVINO_ASSERT(fmt == "ov-cgraph-v2",
+                    "[GGML] unrecognised cgraph artifact format '", fmt, "' in ", cgraph_json,
+                    " (expected 'ov-cgraph-v2')");
+    OPENVINO_ASSERT(doc.contains("weights") && doc["weights"].is_object(),
+                    "[GGML] cgraph artifact '", cgraph_json, "' is missing 'weights' object");
+    OPENVINO_ASSERT(doc.contains("leaves") && doc["leaves"].is_array(),
+                    "[GGML] cgraph artifact '", cgraph_json, "' is missing 'leaves' array");
+    OPENVINO_ASSERT(doc.contains("nodes") && doc["nodes"].is_array(),
+                    "[GGML] cgraph artifact '", cgraph_json, "' is missing 'nodes' array");
+    // Validate required producer metadata up front before allocating any backend buffers.
+    (void)parse_producer(doc, cgraph_json);
     return doc;
 }
 
-void build(GgmlModel::Impl& im, const json& doc) {
+void build(GgmlModel::Impl& im, const json& doc, const std::string& cgraph_json) {
+    im.producer = parse_producer(doc, cgraph_json);
+    const char* rv = ggml_version();
+    if (rv && rv[0] != '\0' && im.producer.ggml_version != rv) {
+        fprintf(stderr,
+                "[GGML] warning: artifact '%s' was produced with ggml %s (%s), "
+                "but this plugin links ggml %s; op or op_params mismatches may occur\n",
+                cgraph_json.c_str(), im.producer.ggml_version.c_str(),
+                im.producer.summary().c_str(), rv);
+    }
     // The runners address every attention mask with ONE slot space and the graph's n_kv stride.
     // That is sound while the masks agree on width: a dump made with llama.cpp's defaults gives
     // each n_kv, and a NO_FILL reference dump gives each the occupancy padded to 256. The
@@ -818,7 +1056,7 @@ std::shared_ptr<GgmlModel> GgmlModel::from_cgraph(const std::string& cgraph_json
     auto& im = *model->m_impl;
     im.init_backend(backend_name);
     im.load_weights(gguf_path);
-    build(im, doc);
+    build(im, doc, cgraph_json);
     return model;
 }
 
@@ -830,7 +1068,7 @@ std::shared_ptr<GgmlModel> GgmlModel::from_cgraph(const std::string& cgraph_json
     std::shared_ptr<GgmlModel> model(new GgmlModel());
     model->m_impl->fresh_caches = cache_mode == CacheMode::Fresh;
     model->m_impl->share_from(base, *base->m_impl);
-    build(*model->m_impl, doc);
+    build(*model->m_impl, doc, cgraph_json);
     return model;
 }
 
