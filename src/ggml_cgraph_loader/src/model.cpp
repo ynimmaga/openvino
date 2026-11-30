@@ -500,6 +500,10 @@ bool GgmlModel::has_recurrent_state() const {
     return false;
 }
 
+bool GgmlModel::is_persistent_state(const std::string& name) const {
+    return name.rfind("cache_", 0) == 0 || m_impl->out.state_names.count(name) > 0;
+}
+
 void GgmlModel::zero_recurrent_state() {
     for (const auto& kv : m_impl->out.externals) {
         if (kv.first.rfind("cache_r_", 0) == 0 || kv.first.rfind("cache_s_", 0) == 0 || m_impl->out.state_names.count(kv.first)) {

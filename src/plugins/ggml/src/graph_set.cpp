@@ -84,13 +84,25 @@ size_t GraphSet::max_tokens() const {
 }
 
 const GraphSet::Graph& GraphSet::pick(size_t remaining,
-                                      const std::function<size_t(size_t rows)>& slots_needed) const {
+                                      const std::function<size_t(size_t rows)>& slots_needed,
+                                      bool exact_only) const {
     std::set<size_t> token_counts;
     for (const auto& g : m_graphs) {
-        token_counts.insert(g.tokens);
+        if (!exact_only || g.tokens <= remaining) {
+            token_counts.insert(g.tokens);
+        }
     }
-    auto t = token_counts.lower_bound(remaining);
-    const size_t preferred = t != token_counts.end() ? *t : *token_counts.rbegin();
+    OPENVINO_ASSERT(!token_counts.empty(),
+                    "[GGML] no graph with <= ",
+                    remaining,
+                    " rows is available for an exact-fill pass");
+    size_t preferred = 0;
+    if (exact_only) {
+        preferred = *token_counts.rbegin();
+    } else {
+        auto t = token_counts.lower_bound(remaining);
+        preferred = t != token_counts.end() ? *t : *token_counts.rbegin();
+    }
     // A token count may only be dumped for small windows; fall back to fewer rows per pass then.
     size_t need = 0;
     for (auto it = token_counts.rbegin(); it != token_counts.rend(); ++it) {

@@ -148,10 +148,10 @@ struct Loader {
     GgmlModel::Impl& im;
     std::map<std::string, ggml_tensor*> by_id;
 
-    // The base model's KV cache of this name if this graph is built over one: the cache itself,
-    // or a view of its first ne[1] slots for a graph dumped with a smaller n_kv.
+    // The base model's KV cache or persistent recurrent state of this name if this graph is built
+    // over one: the tensor itself, or a view of its first ne[1] slots for a smaller n_kv graph.
     ggml_tensor* base_cache(const std::string& name, ggml_type type, const std::vector<int64_t>& ne) const {
-        if (!im.base || im.fresh_caches || name.rfind("cache_", 0) != 0) {
+        if (!im.base || im.fresh_caches || !im.base->is_persistent_state(name)) {
             return nullptr;
         }
         const auto& ext = im.base->externals();
@@ -248,11 +248,13 @@ struct Loader {
             }
             const std::string name = l["name"];
             const std::vector<int64_t> ne_vec(ne.begin(), ne.end());
-            if (ggml_tensor* shared = base_cache(name, ltype, ne_vec)) {
-                by_id[id] = shared;
-                im.shared_caches.insert(shared);
-                im.out.externals[name] = shared;
-                continue;
+            if (!l["is_input"].get<bool>()) {
+                if (ggml_tensor* shared = base_cache(name, ltype, ne_vec)) {
+                    by_id[id] = shared;
+                    im.shared_caches.insert(shared);
+                    im.out.externals[name] = shared;
+                    continue;
+                }
             }
             ggml_tensor* t = ggml_new_tensor_4d(im.ctx_ext, ltype, ne[0], ne[1], ne[2], ne[3]);
             ggml_set_name(t, name.c_str());
