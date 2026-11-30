@@ -24,6 +24,7 @@ public:
     std::vector<PortDesc> outputs() const override;
     void infer(const TensorMap& inputs, const TensorMap& outputs) override;
     std::string backend_name() const override;
+    void warmup() override;
 
 private:
     struct Graph {

@@ -118,6 +118,12 @@ std::string DecoderRunner::backend_name() const {
     return m_graphs.main().backend_name();
 }
 
+void DecoderRunner::warmup() {
+    for (const auto& g : m_graphs.graphs()) {
+        g.model->warmup();
+    }
+}
+
 size_t DecoderRunner::kv_capacity() const {
     // Usable KV slots: once a sequence passes this many, slots wrap around the ring
     // (llama.cpp --ctx-shift semantics: the oldest positions are evicted).

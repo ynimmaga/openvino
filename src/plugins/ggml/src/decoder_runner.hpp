@@ -21,6 +21,7 @@ public:
     std::vector<ov::SoPtr<ov::IVariableState>> states() const override;
     std::string backend_name() const override;
     ov::AnyMap properties() const override;
+    void warmup() override;
 
 private:
     struct Rows {

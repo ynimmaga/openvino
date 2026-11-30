@@ -193,6 +193,16 @@ bool GgmlModel::compute() {
     return ggml_backend_graph_compute(m_impl->backend, m_impl->gf) == GGML_STATUS_SUCCESS;
 }
 
+void GgmlModel::warmup() {
+    if (ggml_backend_dev_type(ggml_backend_get_device(m_impl->backend)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return;
+    }
+    const ggml_status status = m_impl->sched ? ggml_backend_sched_graph_compute(m_impl->sched, m_impl->gf)
+                                             : ggml_backend_graph_compute(m_impl->backend, m_impl->gf);
+    OPENVINO_ASSERT(status == GGML_STATUS_SUCCESS, "[GGML] warm-up compute failed on ", backend_name());
+    ggml_backend_synchronize(m_impl->backend);
+}
+
 bool GgmlModel::write_input(const std::string& name, const void* data, size_t bytes) {
     auto it = m_impl->out.externals.find(name);
     if (it == m_impl->out.externals.end()) {

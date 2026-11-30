@@ -56,6 +56,10 @@ public:
     virtual ov::AnyMap properties() const {
         return {};
     }
+
+    /// Run each owned graph once on non-CPU backends to trigger lazy pipeline compilation at
+    /// compile_model() time. Called only on the template runner, never on per-request runners.
+    virtual void warmup() = 0;
 };
 
 /// Properties accepted by core.compile_model(<artifact.json>, "GGML", ...).

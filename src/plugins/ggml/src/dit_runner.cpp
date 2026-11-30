@@ -82,6 +82,12 @@ std::string DitRunner::backend_name() const {
     return m_graphs.front().model->backend_name();
 }
 
+void DitRunner::warmup() {
+    for (const auto& g : m_graphs) {
+        g.model->warmup();
+    }
+}
+
 void DitRunner::infer(const TensorMap& inputs, const TensorMap& outputs) {
     const auto hs_shape = inputs.at("hidden_states")->get_shape();
     const auto ctx_shape = inputs.at("encoder_hidden_states")->get_shape();

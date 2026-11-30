@@ -59,6 +59,10 @@ std::string VisionRunner::backend_name() const {
     return m_model->backend_name();
 }
 
+void VisionRunner::warmup() {
+    m_model->warmup();
+}
+
 // ---------------------------------------------------------------------------------- token embeddings
 
 TokenEmbeddingsRunner::TokenEmbeddingsRunner(std::shared_ptr<GgmlModel> model) : m_model(std::move(model)) {
@@ -103,6 +107,10 @@ void TokenEmbeddingsRunner::infer(const TensorMap& inputs, const TensorMap& outp
 
 std::string TokenEmbeddingsRunner::backend_name() const {
     return m_model->backend_name();
+}
+
+void TokenEmbeddingsRunner::warmup() {
+    m_model->warmup();
 }
 
 }  // namespace ggml_plugin
