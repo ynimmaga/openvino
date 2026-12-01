@@ -31,10 +31,10 @@ inline uint16_t to_half(float f) {
 }
 
 /// The graphs of one decoder, all emitted from one builder graph: the main graph (one token per
-/// pass) and one per GGML_PREFILL_BUCKETS token count. They share the main graph's weights and KV
-/// cache, so the main graph has the largest n_kv; a graph over a smaller window sees a view of the
-/// cache's first slots. Attention spans a graph's whole window, so running the smallest window that
-/// covers a sequence keeps short sequences fast while long ones still fit.
+/// pass), one per GGML_PREFILL_BUCKETS token count, and one-token graphs over smaller windows. They
+/// share the main graph's weights and KV cache, so the main graph has the largest n_kv; a smaller
+/// window sees a view of the cache's first slots. Attention spans a graph's whole window, so running
+/// the smallest window that covers a sequence keeps short sequences fast while long ones still fit.
 class GraphSet {
 public:
     struct Graph {

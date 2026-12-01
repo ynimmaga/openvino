@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <set>
 
 #include "openvino/core/except.hpp"
@@ -44,6 +45,18 @@ GraphSet::GraphSet(std::shared_ptr<GgmlModel> main, const RunnerConfig& config) 
         const GraphShape shape{tokens, main_n_kv, config.paged ? tokens : 1};
         auto model = GgmlModel::from_gguf(m_graphs.front().model, shape);
         m_graphs.push_back({rows_of(*model), model->context_size(), std::move(model)});
+    }
+
+    // A decode step attends over its graph's whole window, so the step graph also comes in windows
+    // of 512, 1024, ... slots below the context: views of the first slots of the same cache, used
+    // while a sequence fits in them. Prefill passes are dominated by the matmuls and keep the full
+    // window. GGML_NO_KV_WINDOWS=1 (debugging) emits the full window only.
+    if (!std::getenv("GGML_NO_KV_WINDOWS")) {
+        for (size_t window = 512; window < main_n_kv; window *= 2) {
+            const GraphShape shape{main_tokens, window, main_tokens};
+            auto model = GgmlModel::from_gguf(m_graphs.front().model, shape);
+            m_graphs.push_back({rows_of(*model), model->context_size(), std::move(model)});
+        }
     }
 
     // Attention temperature: the constants live in the GGUF for Mistral-3 and DeepSeek-2; Llama-4 hard-codes them.
