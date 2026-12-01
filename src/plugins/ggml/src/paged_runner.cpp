@@ -36,9 +36,9 @@ PagedDecoderRunner::PagedDecoderRunner(std::shared_ptr<GgmlModel> model, const R
     m_vocab = m_graphs.main().logits_size();
     for (const auto& g : m_graphs.graphs()) {
         OPENVINO_ASSERT(g.model->output_size() == g.tokens * m_vocab,
-                        "[GGML] paged decoder graphs must be dumped with ALL_LOGITS=1 (",
+                        "[GGML] paged decoder graphs need every row's logits (the ",
                         g.tokens,
-                        "-token graph is not): rows of different sequences each need their logits");
+                        "-token graph has fewer): rows of different sequences each need their logits");
     }
     OPENVINO_ASSERT(m_graphs.max_tokens() <= BLOCK_SIZE, "[GGML] paged decoder graphs take at most ", BLOCK_SIZE, " rows");
     OPENVINO_ASSERT(m_graphs.max_n_kv() >= 2 * BLOCK_SIZE, "[GGML] paged decoder: n_kv is too small");
@@ -97,7 +97,7 @@ void PagedDecoderRunner::sync_forked_blocks(const ov::SoPtr<ov::ITensor>& key_ca
                         m_pool_blocks,
                         " blocks; set SchedulerConfig::num_kv_blocks <= ",
                         m_pool_blocks,
-                        " (or re-dump with a larger n_kv)");
+                        " (or compile with a larger GGML_CONTEXT_SIZE)");
         uint32_t tag = 0;
         std::memcpy(&tag, bytes + b * BLOCK_SIZE, sizeof(tag));
         const uint32_t own = static_cast<uint32_t>(b) + 1;

@@ -9,8 +9,6 @@
 namespace ov {
 namespace ggml_plugin {
 
-using ov::ggml_cgraph_loader::GgmlModel;
-
 class DecoderRunner : public Runner {
 public:
     DecoderRunner(std::shared_ptr<GgmlModel> model, const RunnerConfig& config);

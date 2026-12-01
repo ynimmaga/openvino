@@ -3,10 +3,10 @@
 //
 // Internal: the backend/buffer machinery around the graph.
 //
-// A GgmlModel is built from a dumped llama.cpp cgraph artifact (cgraph_loader.cpp). Everything
+// A GgmlModel is emitted from the GGUF frontend's builder graph (gguf_emitter.cpp). Everything
 // AROUND the graph -- backend selection, weight upload, the external context that keeps inputs
-// and KV caches alive across compute() calls, graph allocation -- lives here so the loader only
-// has to describe the topology. The public GgmlModel surface is implemented in model.cpp.
+// and KV caches alive across compute() calls, graph allocation -- lives here so the emitter only
+// has to describe the topology. The GgmlModel surface is implemented in ggml_model.cpp.
 #pragma once
 
 #include <cstdint>
@@ -21,13 +21,13 @@
 #include "ggml.h"
 #include "gguf.h"
 
+#include "ggml_model.hpp"
 #include "openvino/core/except.hpp"
-#include "openvino/ggml_cgraph_loader/ggml_model.hpp"
 
 namespace ov {
-namespace ggml_cgraph_loader {
+namespace ggml_plugin {
 
-constexpr int MAX_NODES = 8192;
+constexpr int MAX_NODES = 16384;
 
 /// fseek to a 64-bit offset (long is 32-bit on Windows, so fseek fails past 2 GB).
 inline int seek64(FILE* f, uint64_t offset) {
@@ -38,7 +38,7 @@ inline int seek64(FILE* f, uint64_t offset) {
 #endif
 }
 
-/// Graph outputs, owned by the caller: the producer (the Loader) is destroyed after building, so
+/// Graph outputs, owned by the caller: the producer (the emitter) is destroyed after building, so
 /// anything needed afterwards must live here.
 struct Out {
     std::map<std::string, ggml_tensor*> map, externals, named_outputs;
@@ -63,26 +63,28 @@ struct GgmlModel::Impl {
     ggml_gallocr_t alloc = nullptr;
     ggml_cgraph* gf = nullptr;
     std::map<std::string, ggml_tensor*> wmap;  // gguf tensor name -> uploaded weight
-    size_t n_kv = 0;  // baked into the graph shapes; 0 when unknown
-    ProducerInfo producer;
+    size_t n_kv = 0;  // baked into the graph shapes
+    /// The builder graph; base and bucket graphs share one.
+    std::shared_ptr<const ov::frontend::gguf::GgufGraph> graph;
+    std::string description;
     struct GraphInputRecord {
         std::string id;
         std::string name;
         int64_t ne[4] = {1, 1, 1, 1};
         ggml_tensor* tensor = nullptr;
     };
-    /// Every non-constant "is_input" leaf in the artifact, for fail-fast unbound-input checks.
+    /// Every graph input, for fail-fast unbound-input checks.
     std::vector<GraphInputRecord> graph_inputs;
     // Sliding-window attention: input alias (self_kq_mask*) -> window; absent means full-causal.
     std::map<std::string, int> swa_window;
-    /// Inputs whose value the artifact carries; written once after allocation.
+    /// Tensors whose value the graph carries (generated weights, constant inputs); written once after allocation.
     std::vector<std::pair<ggml_tensor*, std::vector<uint8_t>>> constants;
     Out out;
-    /// Set when built over another model (from_cgraph(json, base)): backend, weights, gguf and the
+    /// Set when built over another model (from_gguf(base, ...)): backend, weights, gguf and the
     /// shared caches belong to it, and this keeps it alive.
     std::shared_ptr<GgmlModel> base;
     std::set<ggml_tensor*> shared_caches;
-    /// from_cgraph(json, base, CacheMode::Fresh): weights come from base, every cache is own.
+    /// from_gguf(base, shape, CacheMode::Fresh): weights come from base, every cache is own.
     bool fresh_caches = false;
     bool alibi = false;  // some attention node has max_bias > 0
     /// Set when some op cannot run on `backend` (e.g. a kernel the GPU backend lacks for these
@@ -181,7 +183,8 @@ struct GgmlModel::Impl {
         if (ggml_get_first_tensor(ctx_ext)) {
             ebuf = ggml_backend_alloc_ctx_tensors(ctx_ext, backend);
             OPENVINO_ASSERT(ebuf, "[GGML] not enough memory on ", ggml_backend_name(backend),
-                            " for the KV caches and graph inputs");
+                            " for the KV caches and graph inputs of ", n_kv,
+                            " slots; a smaller GGML_CONTEXT_SIZE needs less");
             // Backend memory is not cleared, and an input no runner writes must still hold valid indices.
             ggml_backend_buffer_clear(ebuf, 0);
         }
@@ -243,9 +246,9 @@ struct GgmlModel::Impl {
         for (const auto& u : out.unsupported) {
             list += (list.empty() ? "" : ", ") + u;
         }
-        OPENVINO_THROW("[GGML] cannot translate: ", list, " (artifact producer: ", producer.summary(), ")");
+        OPENVINO_THROW("[GGML] cannot emit: ", list, " (", description, ")");
     }
 };
 
-}  // namespace ggml_cgraph_loader
+}  // namespace ggml_plugin
 }  // namespace ov

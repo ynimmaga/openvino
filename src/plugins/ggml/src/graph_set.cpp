@@ -26,22 +26,24 @@ size_t GraphSet::positions_per_token(const GgmlModel& model) {
 GraphSet::GraphSet(std::shared_ptr<GgmlModel> main, const RunnerConfig& config) {
     const size_t main_tokens = rows_of(*main);
     const size_t main_n_kv = main->context_size();
-    OPENVINO_ASSERT(main_n_kv > 0, "[GGML] decoder artifact reports no context size");
+    OPENVINO_ASSERT(main_n_kv > 0, "[GGML] decoder graph reports no context size");
     m_graphs.push_back({main_tokens, main_n_kv, std::move(main)});
-    for (const auto& path : config.buckets) {
-        auto model = GgmlModel::from_cgraph(path.string(), m_graphs.front().model);
-        Graph g{rows_of(*model), model->context_size(), model};
-        OPENVINO_ASSERT(g.n_kv <= main_n_kv,
-                        "[GGML] ",
-                        path,
-                        " has n_kv ",
-                        g.n_kv,
-                        " > the main artifact's ",
-                        main_n_kv,
-                        ": the main artifact must be the largest window (it owns the KV cache)");
-        OPENVINO_ASSERT(model->logits_size() == m_graphs.front().model->logits_size(),
-                        "[GGML] all graphs must share one vocabulary");
-        m_graphs.push_back(std::move(g));
+    // Padding rows would enter a recurrent state, so recurrent models prefill one token per pass.
+    const bool recurrent = m_graphs.front().model->has_recurrent_state();
+    for (size_t tokens : recurrent ? std::vector<size_t>{} : config.prefill_buckets) {
+        // The paged runner packs at most one KV block of rows per pass and samples any of them.
+        if (config.paged) {
+            tokens = std::min<size_t>(tokens, 32);
+        }
+        const bool emitted = std::any_of(m_graphs.begin(), m_graphs.end(), [&](const Graph& g) {
+            return g.tokens == tokens;
+        });
+        if (emitted || tokens >= main_n_kv) {
+            continue;
+        }
+        const GraphShape shape{tokens, main_n_kv, config.paged ? tokens : 1};
+        auto model = GgmlModel::from_gguf(m_graphs.front().model, shape);
+        m_graphs.push_back({rows_of(*model), model->context_size(), std::move(model)});
     }
 
     // Attention temperature: the constants live in the GGUF for Mistral-3 and DeepSeek-2; Llama-4 hard-codes them.
@@ -91,7 +93,7 @@ const GraphSet::Graph& GraphSet::pick(size_t remaining,
     }
     auto t = token_counts.lower_bound(remaining);
     const size_t preferred = t != token_counts.end() ? *t : *token_counts.rbegin();
-    // A token count may only be dumped for small windows; fall back to fewer rows per pass then.
+    // A token count may only exist for small windows; fall back to fewer rows per pass then.
     size_t need = 0;
     for (auto it = token_counts.rbegin(); it != token_counts.rend(); ++it) {
         if (*it > preferred) {
@@ -108,7 +110,7 @@ const GraphSet::Graph& GraphSet::pick(size_t remaining,
             return *best;
         }
     }
-    OPENVINO_THROW("[GGML] ", need, " KV slots are needed but no graph covers them; re-dump with a larger n_kv");
+    OPENVINO_THROW("[GGML] ", need, " KV slots are needed but no graph covers them; compile with a larger GGML_CONTEXT_SIZE");
 }
 
 }  // namespace ggml_plugin

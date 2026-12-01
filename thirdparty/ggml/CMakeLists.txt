@@ -4,7 +4,7 @@
 # ggml -- https://github.com/ggml-org/ggml (MIT)
 #
 # Downloaded on demand rather than vendored as a submodule: it is only needed when
-# ENABLE_GGML_CGRAPH_LOADER is set, and the Vulkan backend alone is ~43 MB of precompiled SPIR-V, so
+# ENABLE_GGML_PLUGIN is set, and the Vulkan backend alone is ~43 MB of precompiled SPIR-V, so
 # there is no reason to make every clone pay for it.
 #
 # This is the STANDALONE ggml project, not llama.cpp. ggml is a self-contained CMake project with
@@ -19,7 +19,7 @@ find_package(ggml QUIET)
 if(ggml_FOUND)
     message(STATUS "ggml: using pre-installed ggml at ${ggml_DIR}")
     # find_package ran in THIS directory scope, so the imported targets it created are invisible
-    # to src/ggml_cgraph_loader. Promote them; ggml-config.cmake declares real IMPORTED targets (not
+    # to src/plugins/ggml. Promote them; ggml-config.cmake declares real IMPORTED targets (not
     # ALIASes), so this is legal here and only here.
     foreach(_tgt ggml::ggml ggml::ggml-base)
         if(TARGET ${_tgt})
@@ -28,7 +28,7 @@ if(ggml_FOUND)
     endforeach()
 
     # Verify that the pre-installed ggml carries the patches OpenVINO expects, rather than
-    # silently building a loader that will fail on long tensor names or PTQ1_0 models.
+    # silently building a plugin that will fail on long tensor names or PTQ1_0 models.
     option(OV_GGML_ALLOW_UNPATCHED
            "Allow a pre-installed ggml lacking OpenVINO's GGML_MAX_NAME/PTQ1_0 patches" OFF)
     include(CheckCXXSourceCompiles)
@@ -72,7 +72,7 @@ if(ENABLE_GGML_VULKAN)
     message(STATUS "ggml: Vulkan backend enabled (glslc: ${OV_GLSLC_EXECUTABLE})")
 endif()
 
-# Build bundled ggml as private static libraries embedded in openvino_ggml_cgraph_loader so our
+# Build bundled ggml as private static libraries embedded in openvino_ggml_plugin so our
 # ABI-patched ggml (GGML_MAX_NAME=128, GGML_TYPE_PTQ1_0) never ships stock-named shared libraries
 # or exports ggml_* symbols that collide with another ggml (e.g. llama.cpp) in the same process.
 # Set BUILD_SHARED_LIBS as a directory-local variable (CMP0077=NEW) so OpenVINO's cache is untouched.
@@ -113,7 +113,7 @@ FetchContent_Declare(ggml
 message(STATUS "ggml: fetching ${OV_GGML_GIT_TAG} (set -Dggml_DIR=... to use a prebuilt one)")
 FetchContent_MakeAvailable(ggml)
 
-# FetchContent gives bare targets (ggml, ggml-base); the loader links the namespaced names that
+# FetchContent gives bare targets (ggml, ggml-base); the plugin links the namespaced names that
 # find_package would have provided, so alias them and keep both paths identical.
 foreach(_tgt ggml ggml-base)
     if(TARGET ${_tgt} AND NOT TARGET ggml::${_tgt})
@@ -122,7 +122,7 @@ foreach(_tgt ggml ggml-base)
 endforeach()
 
 # Backends (ggml-cpu, ggml-vulkan) are statically linked and self-register in ggml_backend_registry;
-# tell the loader not to call ggml_backend_load_all(), which would scan disk for external ggml-*.dll/.so.
+# tell the plugin not to call ggml_backend_load_all(), which would scan disk for external ggml-*.dll/.so.
 if(TARGET ggml)
     target_compile_definitions(ggml INTERFACE OV_GGML_STATIC_BACKENDS=1)
 endif()

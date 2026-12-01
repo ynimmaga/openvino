@@ -19,11 +19,15 @@
 #include "openvino/runtime/so_ptr.hpp"
 
 namespace ov {
-namespace ggml_cgraph_loader {
-class GgmlModel;
-}  // namespace ggml_cgraph_loader
+namespace frontend {
+namespace gguf {
+struct GgufGraph;
+}  // namespace gguf
+}  // namespace frontend
 
 namespace ggml_plugin {
+
+class GgmlModel;
 
 struct PortDesc {
     std::string name;
@@ -33,9 +37,9 @@ struct PortDesc {
 
 using TensorMap = std::map<std::string, ov::SoPtr<ov::ITensor>>;
 
-/// Executes one cgraph artifact behind an OpenVINO-style interface. Each runner translates the
+/// Executes a model's ggml graphs behind an OpenVINO-style interface. Each runner translates the
 /// inputs/outputs an OpenVINO model of the same role would have (e.g. input_ids/attention_mask ->
-/// logits for a stateful LLM) into the ggml graph inputs the artifact was dumped with.
+/// logits for a stateful LLM) into the ggml graph inputs.
 class Runner {
 public:
     virtual ~Runner() = default;
@@ -58,34 +62,33 @@ public:
     }
 };
 
-/// Properties accepted by core.compile_model(<artifact.json>, "GGML", ...).
+/// Properties accepted by core.compile_model("<model>.gguf", "GGML", ...).
 struct RunnerConfig {
-    std::filesystem::path weights;  // GGML_WEIGHTS: the .gguf the artifact reads its weights from
-    std::string backend;            // GGML_BACKEND: ggml device name ("Vulkan0", "CPU"); empty = auto
-    std::vector<std::filesystem::path> buckets;  // GGML_BUCKETS: more graphs of the model (token counts, windows)
-    std::filesystem::path cross;                      // GGML_CROSS: whisper cross-attention K/V graph
+    std::string backend;  // GGML_BACKEND: ggml device name ("Vulkan0", "CPU"); empty = auto
+    size_t context = 0;   // GGML_CONTEXT_SIZE: KV slots; 0 = min(the model's context_length, 4096)
+    std::vector<size_t> prefill_buckets{64};  // GGML_PREFILL_BUCKETS: token counts of the extra prefill graphs
     bool paged = false;  // GGML_PAGED: decoder with GenAI's paged attention (continuous batching) interface
 
     static RunnerConfig parse(const ov::AnyMap& properties);
 };
 
 /// Runner plus the GgmlModel behind it. The caller registers `model` as the weight base for the
-/// artifact's (GGML_WEIGHTS, GGML_BACKEND) pair when it uploaded the weights itself.
+/// (model file, GGML_BACKEND) pair when it uploaded the weights itself.
 struct RunnerResult {
     std::shared_ptr<Runner> runner;
-    std::shared_ptr<ov::ggml_cgraph_loader::GgmlModel> model;
+    std::shared_ptr<GgmlModel> model;
 };
 
-/// Picks the runner from the graph inputs the artifact declares. `base`, when non-null, is the
-/// already-uploaded model of the same GGUF: the new graph shares its backend and weights and
-/// keeps its own KV caches (CacheMode::Fresh).
-RunnerResult make_runner(const std::filesystem::path& artifact, const RunnerConfig& config,
-                         const std::shared_ptr<ov::ggml_cgraph_loader::GgmlModel>& base = nullptr);
+/// Emits the model's graphs and picks the runner from the inputs they declare. `base`, when
+/// non-null, is the already-uploaded model of the same GGUF: the new graphs share its backend and
+/// weights and keep their own KV caches (CacheMode::Fresh).
+RunnerResult make_runner(const std::shared_ptr<const ov::frontend::gguf::GgufGraph>& graph,
+                         const std::filesystem::path& gguf,
+                         const RunnerConfig& config,
+                         const std::shared_ptr<GgmlModel>& base = nullptr);
 
-/// Fails fast if `model` declares any non-constant "is_input" leaf not matched by `claimed`.
-void validate_claimed_inputs(const ov::ggml_cgraph_loader::GgmlModel& model,
-                             const std::set<std::string>& claimed,
-                             const std::string& runner_name);
+/// Fails fast if `model` declares any graph input not matched by `claimed`.
+void validate_claimed_inputs(const GgmlModel& model, const std::set<std::string>& claimed, const std::string& runner_name);
 
 }  // namespace ggml_plugin
 }  // namespace ov

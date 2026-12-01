@@ -10,19 +10,12 @@
 #include <memory>
 #include <vector>
 
-#include "openvino/ggml_cgraph_loader/ggml_model.hpp"
+#include "ggml_model.hpp"
 #include "runner.hpp"
 
 namespace ov {
 namespace ggml_plugin {
 
-using ov::ggml_cgraph_loader::GgmlModel;
-
-/// The graphs of one decoder: the main artifact plus GGML_BUCKETS, each dumped for some token count
-/// (N_TOKENS) and context size (n_kv). They share the main artifact's weights and KV cache, so the
-/// main artifact must have the largest n_kv; smaller ones see a view of the cache's first slots.
-/// Attention spans a graph's whole window, so running the smallest window that covers a sequence
-/// keeps short sequences fast while long ones still fit.
 /// IEEE half from float, for mask values (small integers, -inf); no denormals.
 inline uint16_t to_half(float f) {
     uint32_t x;
@@ -37,6 +30,11 @@ inline uint16_t to_half(float f) {
     return static_cast<uint16_t>(sign | h);
 }
 
+/// The graphs of one decoder, all emitted from one builder graph: the main graph (one token per
+/// pass) and one per GGML_PREFILL_BUCKETS token count. They share the main graph's weights and KV
+/// cache, so the main graph has the largest n_kv; a graph over a smaller window sees a view of the
+/// cache's first slots. Attention spans a graph's whole window, so running the smallest window that
+/// covers a sequence keeps short sequences fast while long ones still fit.
 class GraphSet {
 public:
     struct Graph {
@@ -77,7 +75,7 @@ public:
     const Graph& pick(size_t remaining, const std::function<size_t(size_t rows)>& slots_needed) const;
 
 private:
-    std::vector<Graph> m_graphs;  // [0] is the main artifact
+    std::vector<Graph> m_graphs;  // [0] is the main graph
     float m_temp_scale = 0.0f, m_temp_offset = 0.0f;
     int32_t m_temp_floor = 0;
 };

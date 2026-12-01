@@ -2,9 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// Causal LM decoder (dump_cgraph, optionally DUMP_VLM_DECODER) behind the interface of a stateful
-// OpenVINO LLM: input_ids (or inputs_embeds), attention_mask, position_ids, beam_idx -> logits,
-// with the KV cache held as state between calls.
+// Causal LM decoder behind the interface of a stateful OpenVINO LLM: input_ids (or inputs_embeds),
+// attention_mask, position_ids, beam_idx -> logits, with the KV cache held as state between calls.
 
 #include "decoder_runner.hpp"
 
@@ -71,7 +70,7 @@ DecoderRunner::DecoderRunner(std::shared_ptr<GgmlModel> model, const RunnerConfi
                     m_ple.input = name;
                 }
             }
-            OPENVINO_ASSERT(!m_ple.input.empty(), "[GGML] cannot find the n-gram embedding index input in the artifact");
+            OPENVINO_ASSERT(!m_ple.input.empty(), "[GGML] cannot find the n-gram embedding index input in the graph");
         }
     }
     m_scratch_slots = m_graphs.max_tokens() - 1;
@@ -298,11 +297,11 @@ void DecoderRunner::infer(const TensorMap& inputs, const TensorMap& outputs) {
         OPENVINO_ASSERT(total <= usable,
                         "[GGML] sequence length ",
                         total,
-                        " exceeds the recurrent artifact's context (",
+                        " exceeds the recurrent model's context (",
                         usable,
                         " usable of ",
                         m_graphs.max_n_kv(),
-                        " slots); re-dump with a larger n_kv");
+                        " slots); compile with a larger GGML_CONTEXT_SIZE");
     }
     // Non-recurrent: sequences longer than `usable` wrap around the ring (llama.cpp --ctx-shift
     // semantics) -- the oldest positions are evicted and masked out.

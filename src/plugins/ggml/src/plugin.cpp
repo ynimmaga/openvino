@@ -6,8 +6,9 @@
 
 #include <filesystem>
 
+#include "ggml_model.hpp"
 #include "openvino/core/model.hpp"
-#include "openvino/ggml_cgraph_loader/ggml_model.hpp"
+#include "openvino/frontend/gguf/builder/gguf_graph.hpp"
 #include "openvino/op/op.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
@@ -79,30 +80,17 @@ Plugin::Plugin() {
 namespace {
 // The same GGUF on the same backend gets one upload; a different spelling of the path or an
 // empty backend name (auto) means a separate entry, which is conservative, never wrong.
-std::string weights_key(const ov::AnyMap& config) {
-    const auto w = config.find("GGML_WEIGHTS");
-    if (w == config.end()) {
-        return {};
-    }
+std::string weights_key(const std::filesystem::path& gguf, const std::string& backend) {
     std::error_code ec;
-    std::filesystem::path p = std::filesystem::weakly_canonical(
-        std::filesystem::path(w->second.as<std::string>()), ec);
+    std::filesystem::path p = std::filesystem::weakly_canonical(gguf, ec);
     if (ec) {
-        p = std::filesystem::absolute(w->second.as<std::string>());
-    }
-    std::string backend;
-    if (const auto b = config.find("GGML_BACKEND"); b != config.end()) {
-        backend = b->second.as<std::string>();
+        p = std::filesystem::absolute(gguf);
     }
     return p.string() + "|" + backend;
 }
 }  // namespace
 
-std::shared_ptr<ggml_cgraph_loader::GgmlModel> Plugin::weights_base(const ov::AnyMap& config) const {
-    const std::string key = weights_key(config);
-    if (key.empty()) {
-        return nullptr;
-    }
+std::shared_ptr<GgmlModel> Plugin::weights_base(const std::string& key) const {
     std::lock_guard<std::mutex> lock(m_weights_mutex);
     const auto it = m_weights.find(key);
     if (it == m_weights.end()) {
@@ -115,10 +103,8 @@ std::shared_ptr<ggml_cgraph_loader::GgmlModel> Plugin::weights_base(const ov::An
     return nullptr;
 }
 
-void Plugin::remember_weights(const ov::AnyMap& config,
-                              const std::shared_ptr<ggml_cgraph_loader::GgmlModel>& model) const {
-    const std::string key = weights_key(config);
-    if (key.empty() || !model) {
+void Plugin::remember_weights(const std::string& key, const std::shared_ptr<GgmlModel>& model) const {
+    if (!model) {
         return;
     }
     std::lock_guard<std::mutex> lock(m_weights_mutex);
@@ -136,18 +122,23 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::filesystem:
         config[k] = v;
     }
     const RunnerConfig cfg = RunnerConfig::parse(config);
-    const auto base = weights_base(config);
-    auto result = make_runner(model_path, cfg, base);
+    OPENVINO_ASSERT(model_path.extension() == ".gguf",
+                    "[GGML] the GGML device compiles .gguf models: core.compile_model(\"<model>.gguf\", \"GGML\"), got ",
+                    model_path);
+    const std::string key = weights_key(model_path, cfg.backend);
+    const auto base = weights_base(key);
+    // The builder graph is the same for every compile of the file; a live base already holds it.
+    auto graph = base ? base->graph() : ov::frontend::gguf::build_graph(model_path);
+    auto result = make_runner(graph, model_path, cfg, base);
     if (!base) {
-        remember_weights(config, result.model);
+        remember_weights(key, result.model);
     }
-    return std::make_shared<CompiledModel>(std::move(result), model_path, cfg, shared_from_this());
+    return std::make_shared<CompiledModel>(std::move(result), std::move(graph), model_path, cfg, shared_from_this());
 }
 
 std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<const ov::Model>&,
                                                           const ov::AnyMap&) const {
-    OPENVINO_THROW("[GGML] the GGML device compiles cgraph artifacts by path: "
-                   "core.compile_model(\"<artifact>.json\", \"GGML\", {{\"GGML_WEIGHTS\", \"<model>.gguf\"}})");
+    OPENVINO_THROW("[GGML] the GGML device compiles .gguf models by path: core.compile_model(\"<model>.gguf\", \"GGML\")");
 }
 
 std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<const ov::Model>& model,
@@ -217,12 +208,16 @@ ov::SupportedOpsMap Plugin::query_model(const std::shared_ptr<const ov::Model>&,
 
 // --------------------------------------------------------------------------------------- CompiledModel
 
-CompiledModel::CompiledModel(RunnerResult result, std::filesystem::path artifact, RunnerConfig config,
+CompiledModel::CompiledModel(RunnerResult result,
+                             std::shared_ptr<const ov::frontend::gguf::GgufGraph> graph,
+                             std::filesystem::path gguf,
+                             RunnerConfig config,
                              const std::shared_ptr<const ov::IPlugin>& plugin)
     : ov::ICompiledModel(make_signature(*result.runner), plugin),
       m_template_runner(std::move(result.runner)),
       m_signature(make_signature(*m_template_runner)),
-      m_artifact(std::move(artifact)),
+      m_graph(std::move(graph)),
+      m_gguf(std::move(gguf)),
       m_config(std::move(config)),
       m_template(std::move(result.model)) {}
 
@@ -275,7 +270,11 @@ InferRequest::InferRequest(const std::shared_ptr<const CompiledModel>& compiled_
     : ov::ISyncInferRequest(compiled_model) {
     OPENVINO_ASSERT(compiled_model->shares_upload(),
                     "[GGML] the compiled model kept no weight upload to build a per-request runner over");
-    m_runner = make_runner(compiled_model->artifact(), compiled_model->config(), compiled_model->template_model()).runner;
+    m_runner = make_runner(compiled_model->graph(),
+                           compiled_model->gguf(),
+                           compiled_model->config(),
+                           compiled_model->template_model())
+                   .runner;
     for (const auto& port : get_inputs()) {
         allocate_tensor(port, [&port](ov::SoPtr<ov::ITensor>& tensor) {
             tensor = ov::make_tensor(port.get_element_type(), empty_shape(port.get_partial_shape()));

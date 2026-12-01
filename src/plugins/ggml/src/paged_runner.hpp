@@ -9,17 +9,16 @@
 namespace ov {
 namespace ggml_plugin {
 
-using ov::ggml_cgraph_loader::GgmlModel;
-
 /// Causal LM decoder behind GenAI's paged attention interface (continuous batching): one call
 /// carries the scheduled tokens of many sequences, each with its own block table.
 ///
 /// The ggml graph's KV cache is the block pool: GenAI block b covers cache slots
 /// [(b + 1) * 32, (b + 2) * 32); slots below 32 are scratch for padding rows. Every scheduled token
 /// becomes a graph row that writes its K/V to its own slot and attends to its own sequence's slots
-/// only, so rows of different sequences share one forward pass. Rows are packed into ALL_LOGITS
-/// graphs of 1 / 4 / 8 rows, each pass on the smallest window holding the blocks it touches
-/// (GGML_BUCKETS).
+/// only, so rows of different sequences share one forward pass. Rows are packed into the GraphSet's
+/// graphs: the one-row step and the prefill buckets, which here take at most one block (32 rows)
+/// and compute every row's logits. Each pass runs on the smallest window holding the blocks it
+/// touches.
 ///
 /// key_cache.0 / value_cache.0 hold GenAI's block bookkeeping, not K/V: each block carries its own
 /// id, so a block GenAI copied (copy-on-write when sequences fork) shows up with another block's
