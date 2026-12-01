@@ -233,7 +233,14 @@ std::string attention(GraphEmitter& e,
         e.add_weight(p + "attn_sinks.weight");
         attn_in.push_back(p + "attn_sinks.weight");
     }
-    std::map<std::string, ov::Any> attn_attrs = {{"scale", kq_scale}};
+    // phi3 and the gemma family scale Q ahead of the attention instead of inside it, as llama.cpp's
+    // graphs for them do; the two round differently once Q is converted to f16.
+    float attention_scale = kq_scale;
+    if (cfg.arch == "phi3" || cfg.arch == "gemma" || cfg.arch == "gemma2" || cfg.arch == "gemma3") {
+        attn_in[0] = scale(e, q, kq_scale, p + "Qcur_scaled");
+        attention_scale = 1.0f;
+    }
+    std::map<std::string, ov::Any> attn_attrs = {{"scale", attention_scale}};
     if (cfg.embedding_model)
         attn_attrs["f32_attention"] = true;
     if (cfg.attn_soft_cap != 0.0f)

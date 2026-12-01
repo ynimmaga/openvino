@@ -155,10 +155,12 @@ void DecoderBuilder::build_per_layer_embeddings(const std::string& embd) {
     //
     // Topology (mirrors llama.cpp build_inp_per_layer + project_per_layer_inputs):
     //   pe_tok  = GET_ROWS(per_layer_token_embd, inp_tokens)  -> [1, n_layer, T, n_embd_per_layer]
-    //             scaled by sqrt(n_embd_per_layer)
+    //             scaled by sqrt(n_embd_per_layer) / sqrt(2)
     //   pe_proj = MUL_MAT(per_layer_model_proj, cur_embd)     -> [1, n_layer, T, n_embd_per_layer]
-    //             scaled by 1/sqrt(n_embd) + RMS_NORM(per_layer_proj_norm)
-    //   per_layer_embd = (pe_proj + pe_tok) * 1/sqrt(2)       -> [1, n_layer, T, n_embd_per_layer]
+    //             + RMS_NORM(per_layer_proj_norm / sqrt(2))
+    //   per_layer_embd = pe_proj + pe_tok                     -> [1, n_layer, T, n_embd_per_layer]
+    // llama.cpp folds the 1/sqrt(2) input scale into the token scale and the norm weight, and the
+    // 1/sqrt(n_embd) projection scale into the norm epsilon; the same folding keeps the rounding.
     const int n_layer = m_cfg.n_layer;
     const int pe = m_cfg.n_embd_per_layer;
 
@@ -189,7 +191,8 @@ void DecoderBuilder::build_per_layer_embeddings(const std::string& embd) {
 
     // Token embedding lookup: [1,1,T, pe_total] -> reshape to [1, n_layer, T, pe]
     auto pe_flat = m_emit.add_op("GGML_OP_GET_ROWS", "pe_tok_flat", {"per_layer_token_embd.weight", "inp_tokens"});
-    const float pe_scale = std::sqrt(static_cast<float>(pe));
+    const float inv_sqrt2 = 1.0f / std::sqrt(2.0f);
+    const float pe_scale = std::sqrt(static_cast<float>(pe)) / std::sqrt(2.0f);
     pe_flat = blocks::scale(m_emit, pe_flat, pe_scale, "pe_tok_flat_scaled");
     // Moved to the embedding model as per_layer_inputs in AdaptToGenAI's embedding mode.
     m_emit.value(pe_flat).get_node_shared_ptr()->get_rt_info()["gguf.per_layer_token_embedding"] =
@@ -200,19 +203,18 @@ void DecoderBuilder::build_per_layer_embeddings(const std::string& embd) {
     // per_layer_model_proj is [n_embd, pe_total] -> output [pe_total] per token
     auto proj_flat = m_emit.add_op("GGML_OP_MUL_MAT", "pe_proj_flat", {"per_layer_model_proj.weight", embd});
     const float proj_scale = 1.0f / std::sqrt(static_cast<float>(m_cfg.n_embd));
-    proj_flat = blocks::scale(m_emit, proj_flat, proj_scale, "pe_proj_flat_scaled");
+    const float proj_eps = m_cfg.rms_eps / (proj_scale * proj_scale);
 
     // Reshape to [1, n_layer, T, pe] for per-slice RMS_NORM
     auto proj_4d = reshape_to_layer_major(proj_flat, "pe_proj_4d");
 
     // RMS_NORM + per_layer_proj_norm weight (applied over last dim = pe)
-    auto proj_norm = m_emit.add_op("GGML_OP_RMS_NORM", "pe_proj_rms", {proj_4d}, 0, {{"eps", m_cfg.rms_eps}});
-    auto proj_normed = m_emit.add_op("GGML_OP_MUL", "pe_proj_normed", {proj_norm, "per_layer_proj_norm.weight"});
+    auto proj_norm = m_emit.add_op("GGML_OP_RMS_NORM", "pe_proj_rms", {proj_4d}, 0, {{"eps", proj_eps}});
+    auto norm_weight = blocks::scale(m_emit, "per_layer_proj_norm.weight", inv_sqrt2, "per_layer_proj_norm_scaled");
+    auto proj_normed = m_emit.add_op("GGML_OP_MUL", "pe_proj_normed", {proj_norm, norm_weight});
 
-    // Sum token embd + projection, scale by 1/sqrt(2)
-    auto pe_sum = m_emit.add_op("GGML_OP_ADD", "pe_sum", {proj_normed, pe_tok});
-    const float inv_sqrt2 = 1.0f / std::sqrt(2.0f);
-    m_emit.add_op("GGML_OP_SCALE", "per_layer_embd", {pe_sum}, 0, {{"scale", inv_sqrt2}, {"bias", 0.0f}});
+    // Sum token embd + projection
+    m_emit.add_op("GGML_OP_ADD", "per_layer_embd", {proj_normed, pe_tok});
 }
 
 std::string DecoderBuilder::inject_per_layer_embedding(int il, const std::string& cur, const std::string& inpSA) {
