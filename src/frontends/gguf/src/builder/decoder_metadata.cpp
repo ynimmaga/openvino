@@ -150,6 +150,8 @@ DecoderParameters read_decoder_parameters(const GgufMetadata& m, DecoderParamete
     a.rope.beta_slow = real(m, key("rope.scaling.yarn_beta_slow"), a.rope.beta_slow > 0 ? a.rope.beta_slow : 1.0f);
     a.yarn_log_multiplier = real(m, key("rope.scaling.yarn_log_multiplier"), a.yarn_log_multiplier);
     a.rope.attn_factor = a.rope.attn_factor == 0.0f ? 1.0f : a.rope.attn_factor;
+    // llama.cpp multiplies the RoPE attention factor by rope.scaling.attn_factor (LongRoPE models).
+    a.rope.attn_factor *= real(m, key("rope.scaling.attn_factor"), 1.0f);
     const int context = integer(m, key("context_length"), 2048);
     a.rope.n_ctx_orig =
         integer(m, key("rope.scaling.original_context_length"), a.rope.n_ctx_orig > 0 ? a.rope.n_ctx_orig : context);

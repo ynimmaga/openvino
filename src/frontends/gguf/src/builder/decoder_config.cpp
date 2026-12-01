@@ -246,7 +246,9 @@ DecoderConfig::DecoderConfig(const DecoderParameters& p, const GgufWeightTable& 
     has_qkv_bias = p.attention.qkv_bias.value_or(has("blk.0.attn_q.bias") || has("blk.0.attn_qkv.bias"));
     has_attn_out_bias = p.attention.output_bias.value_or(has("blk.0.attn_output.bias"));
     has_attn_gate = p.attention.output_gate.value_or(has("blk.0.attn_gate.weight"));
-    has_rope_freqs = has("rope_freqs.weight");
+    // LongRoPE (phi3) stores short- and long-context factors instead of rope_freqs; the builder reads
+    // the short ones, which llama.cpp uses while the context fits rope.scaling.original_context_length.
+    has_rope_freqs = has("rope_freqs.weight") || has("rope_factors_short.weight");
     if (!has("blk.0." + attn_post_norm_key) && has("blk.0.post_attention_norm"))
         attn_post_norm_key = "post_attention_norm";
     if (!has("blk.0." + ffn_post_norm_key) && has("blk.0.post_ffw_norm"))

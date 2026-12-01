@@ -159,8 +159,20 @@ DecoderParameters resolve_decoder_parameters(const GgufMetadata& metadata,
     auto p = read_decoder_parameters(metadata, defaults);
     // llama.cpp always renormalizes top-K weights for these built-in families.
     p.experts.normalize_weights = defaults.experts.normalize_weights || p.experts.normalize_weights;
-    if (p.architecture.rfind("minicpm", 0) == 0 && p.scales.logits != 0.0f)
+    // MiniCPM and Granite store the logit scale as a divisor.
+    if ((p.architecture.rfind("minicpm", 0) == 0 || p.architecture == "granite") && p.scales.logits != 0.0f)
         p.scales.logits = 1.0f / p.scales.logits;
+    // llama.cpp ignores phi3's attention.sliding_window: the conversions do not describe the layer
+    // pattern, and treating the layers as sliding ones would also drop their LongRoPE factors.
+    if (p.architecture == "phi3") {
+        p.attention.window_size = 0;
+        p.attention.sliding_window = false;
+        p.attention.sliding_layers.clear();
+    }
+    // Granite turns RoPE off through rope.scaling.finetuned; only the RoPE variant is built.
+    OPENVINO_ASSERT(p.architecture != "granite" ||
+                        metadata.get_bool(p.architecture + ".rope.scaling.finetuned").value_or(true),
+                    "[GGUF] Granite without RoPE (rope.scaling.finetuned = false) is not supported");
     if (p.architecture == "lfm2moe")
         p.experts.weights_scale = 0.0f;
     if (p.architecture == "dflash" && metadata.has(p.architecture + ".hidden_activation")) {

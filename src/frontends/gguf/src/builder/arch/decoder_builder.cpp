@@ -464,7 +464,11 @@ std::shared_ptr<GgufGraph> DecoderBuilder::build() {
 
     // rope freq factors (llama-3 long context, phi-3): an optional 3rd ROPE input.
     if (m_cfg.has_rope_freqs) {
-        m_emit.add_weight("rope_freqs.weight");
+        if (m_emit.has_weight("rope_freqs.weight")) {
+            m_emit.add_weight("rope_freqs.weight");
+        } else {
+            m_emit.add_weight_from("rope_freqs.weight", "rope_factors_short");
+        }
     }
 
     // kq_scale, head size, KV heads and rope config are all computed per-layer inside the loop
