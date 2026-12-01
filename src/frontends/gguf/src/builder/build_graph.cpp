@@ -1,0 +1,31 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+// The builder's GGML op graph for consumers that execute it themselves (dev API).
+
+#include "builder/arch_registry.hpp"
+#include "builder/gguf_builder.hpp"
+#include "builder/gguf_graph.hpp"
+#include "op_table.hpp"
+#include "openvino/core/except.hpp"
+#include "quant/gguf.hpp"
+
+namespace ov::frontend::gguf {
+
+std::shared_ptr<const GgufGraph> build_graph(const std::filesystem::path& file) {
+    return load_gguf_builder(file, default_arch_registry())(get_supported_ops());
+}
+
+std::shared_ptr<const GgufGraph> build_graph(const std::vector<std::filesystem::path>& files) {
+    return load_gguf_builder(files, default_arch_registry())(get_supported_ops());
+}
+
+GgufGraphWeight graph_weight(const GgufOp& op) {
+    OPENVINO_ASSERT(op.op_type == "GGML_OP_NONE", "[GGUF] ", op.name, " is not a weight leaf");
+    const auto source = op.attributes.find("gguf_source");
+    OPENVINO_ASSERT(source != op.attributes.end(), "[GGUF] weight leaf ", op.name, " has no gguf_source");
+    const auto& weight = source->second.as<GgufWeight>();
+    return {weight.source_name, weight.shape, static_cast<int>(weight.qtype), weight.native, weight.data};
+}
+
+}  // namespace ov::frontend::gguf
