@@ -64,10 +64,10 @@ public:
                                     const ov::AnyMap& properties) const override;
 
 private:
-    /// Already-uploaded model for a (GGML_WEIGHTS, GGML_BACKEND) pair, if one is alive.
-    std::shared_ptr<ov::ggml_cgraph_loader::GgmlModel> weights_base(const ov::AnyMap& config) const;
-    /// Record `model` as the uploaded base for its (GGML_WEIGHTS, GGML_BACKEND) pair.
-    void remember_weights(const ov::AnyMap& config,
+    /// Already-uploaded model for a (GGML_WEIGHTS, GGML_BACKEND[, GGML_THREADS]) key, if one is alive.
+    std::shared_ptr<ov::ggml_cgraph_loader::GgmlModel> weights_base(const RunnerConfig& config) const;
+    /// Record `model` as the uploaded base for its (GGML_WEIGHTS, GGML_BACKEND[, GGML_THREADS]) key.
+    void remember_weights(const RunnerConfig& config,
                           const std::shared_ptr<ov::ggml_cgraph_loader::GgmlModel>& model) const;
 
     ov::AnyMap m_config;

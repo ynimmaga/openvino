@@ -9,6 +9,7 @@
 // has to describe the topology. The public GgmlModel surface is implemented in model.cpp.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <map>
@@ -23,6 +24,7 @@
 
 #include "openvino/core/except.hpp"
 #include "openvino/ggml_cgraph_loader/ggml_model.hpp"
+#include "openvino/runtime/system_conf.hpp"
 
 namespace ov {
 namespace ggml_cgraph_loader {
@@ -90,6 +92,8 @@ struct GgmlModel::Impl {
     ggml_backend_t cpu = nullptr;
     ggml_backend_sched_t sched = nullptr;
     std::vector<std::string> fallback_ops;
+    /// Resolved thread count applied to CPU / threaded backends (default: physical core count).
+    int n_threads = 0;
 
     ~Impl() {
         if (sched) ggml_backend_sched_free(sched);
@@ -114,11 +118,34 @@ struct GgmlModel::Impl {
         wctx = o.wctx;
         gg = o.gg;
         wmap = o.wmap;
+        n_threads = o.n_threads;
+    }
+
+    static void apply_n_threads(ggml_backend_t b, int threads) {
+        if (!b || threads <= 0) {
+            return;
+        }
+        ggml_backend_dev_t dev = ggml_backend_get_device(b);
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        if (!reg) {
+            return;
+        }
+        auto set_n_threads_fn = reinterpret_cast<ggml_backend_set_n_threads_t>(
+            ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads"));
+        if (set_n_threads_fn) {
+            set_n_threads_fn(b, threads);
+        }
     }
 
     /// Pick and initialise a ggml backend. Empty name means GPU, then IGPU (Intel integrated
     /// graphics register as IGPU, not GPU), then CPU.
-    void init_backend(const std::string& backend_name) {
+    void init_backend(const std::string& backend_name, int requested_threads = 0) {
+        OPENVINO_ASSERT(requested_threads >= 0,
+                        "[GGML] thread count must be >= 0 (0 = auto physical cores), got ",
+                        requested_threads);
+        // Default to physical P-cores (all physical cores on non-hybrid CPUs): ggml's barrier-synced
+        // threadpool slows down when fast P-cores wait on slower E-cores.
+        n_threads = requested_threads > 0 ? requested_threads : std::max(1, ov::get_number_of_cpu_cores(true));
 #ifndef OV_GGML_STATIC_BACKENDS
         ggml_backend_load_all();
 #endif
@@ -134,6 +161,7 @@ struct GgmlModel::Impl {
         OPENVINO_ASSERT(dev, "[GGML] no ggml backend device available");
         backend = ggml_backend_dev_init(dev, nullptr);
         OPENVINO_ASSERT(backend, "[GGML] failed to initialise backend");
+        apply_n_threads(backend, n_threads);
     }
 
     /// Read every tensor out of the .gguf and upload it to the backend, keyed by gguf name.
@@ -211,6 +239,7 @@ struct GgmlModel::Impl {
             OPENVINO_ASSERT(!is_cpu, "[GGML] the CPU backend cannot run: ", list);
             cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
             OPENVINO_ASSERT(cpu, "[GGML] no CPU backend to run ", list, " on");
+            apply_n_threads(cpu, n_threads);
             ggml_backend_t backends[2] = {backend, cpu};
             sched = ggml_backend_sched_new(backends, nullptr, 2, MAX_NODES, false, false);
             OPENVINO_ASSERT(ggml_backend_sched_alloc_graph(sched, gf), "[GGML] graph allocation failed");

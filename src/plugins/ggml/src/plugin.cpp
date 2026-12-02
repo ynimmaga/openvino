@@ -77,28 +77,42 @@ Plugin::Plugin() {
 }
 
 namespace {
-// The same GGUF on the same backend gets one upload; a different spelling of the path or an
-// empty backend name (auto) means a separate entry, which is conservative, never wrong.
-std::string weights_key(const ov::AnyMap& config) {
-    const auto w = config.find("GGML_WEIGHTS");
-    if (w == config.end()) {
+// Merge `overrides` over `base`, clearing the opposite thread-count alias when only one is supplied
+// so per-call overrides replace plugin-level defaults cleanly while same-call conflicts still fail.
+ov::AnyMap merge_properties(ov::AnyMap base, const ov::AnyMap& overrides) {
+    const bool has_ov_threads = overrides.count(ov::inference_num_threads.name()) > 0;
+    const bool has_ggml_threads = overrides.count("GGML_THREADS") > 0;
+    if (has_ov_threads && !has_ggml_threads) {
+        base.erase("GGML_THREADS");
+    } else if (has_ggml_threads && !has_ov_threads) {
+        base.erase(ov::inference_num_threads.name());
+    }
+    for (const auto& [k, v] : overrides) {
+        base[k] = v;
+    }
+    return base;
+}
+
+// The same GGUF on the same backend gets one upload; a different spelling of the path, an empty
+// backend name (auto), or a distinct explicit thread count means a separate entry (conservative).
+std::string weights_key(const RunnerConfig& cfg) {
+    if (cfg.weights.empty()) {
         return {};
     }
     std::error_code ec;
-    std::filesystem::path p = std::filesystem::weakly_canonical(
-        std::filesystem::path(w->second.as<std::string>()), ec);
+    std::filesystem::path p = std::filesystem::weakly_canonical(cfg.weights, ec);
     if (ec) {
-        p = std::filesystem::absolute(w->second.as<std::string>());
+        p = std::filesystem::absolute(cfg.weights);
     }
-    std::string backend;
-    if (const auto b = config.find("GGML_BACKEND"); b != config.end()) {
-        backend = b->second.as<std::string>();
+    std::string key = p.string() + "|" + cfg.backend;
+    if (cfg.n_threads > 0) {
+        key += "|t=" + std::to_string(cfg.n_threads);
     }
-    return p.string() + "|" + backend;
+    return key;
 }
 }  // namespace
 
-std::shared_ptr<ggml_cgraph_loader::GgmlModel> Plugin::weights_base(const ov::AnyMap& config) const {
+std::shared_ptr<ggml_cgraph_loader::GgmlModel> Plugin::weights_base(const RunnerConfig& config) const {
     const std::string key = weights_key(config);
     if (key.empty()) {
         return nullptr;
@@ -115,7 +129,7 @@ std::shared_ptr<ggml_cgraph_loader::GgmlModel> Plugin::weights_base(const ov::An
     return nullptr;
 }
 
-void Plugin::remember_weights(const ov::AnyMap& config,
+void Plugin::remember_weights(const RunnerConfig& config,
                               const std::shared_ptr<ggml_cgraph_loader::GgmlModel>& model) const {
     const std::string key = weights_key(config);
     if (key.empty() || !model) {
@@ -131,15 +145,11 @@ void Plugin::remember_weights(const ov::AnyMap& config,
 
 std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::filesystem::path& model_path,
                                                           const ov::AnyMap& properties) const {
-    ov::AnyMap config = m_config;
-    for (const auto& [k, v] : properties) {
-        config[k] = v;
-    }
-    const RunnerConfig cfg = RunnerConfig::parse(config);
-    const auto base = weights_base(config);
+    const RunnerConfig cfg = RunnerConfig::parse(merge_properties(m_config, properties));
+    const auto base = weights_base(cfg);
     auto result = make_runner(model_path, cfg, base);
     if (!base) {
-        remember_weights(config, result.model);
+        remember_weights(cfg, result.model);
     }
     return std::make_shared<CompiledModel>(std::move(result), model_path, cfg, shared_from_this());
 }
@@ -157,9 +167,9 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
 }
 
 void Plugin::set_property(const ov::AnyMap& properties) {
-    for (const auto& [k, v] : properties) {
-        m_config[k] = v;
-    }
+    ov::AnyMap next = merge_properties(m_config, properties);
+    RunnerConfig::parse(next);  // fail fast without corrupting m_config on invalid values
+    m_config = std::move(next);
 }
 
 ov::Any Plugin::get_property(const std::string& name, const ov::AnyMap&) const {
@@ -167,7 +177,9 @@ ov::Any Plugin::get_property(const std::string& name, const ov::AnyMap&) const {
         return std::vector<ov::PropertyName>{ov::supported_properties,
                                              ov::available_devices,
                                              ov::device::full_name,
-                                             ov::device::capabilities};
+                                             ov::device::capabilities,
+                                             ov::inference_num_threads,
+                                             ov::PropertyName("GGML_THREADS")};
     } else if (name == ov::internal::supported_properties.name()) {
         return std::vector<ov::PropertyName>{};
     } else if (name == ov::available_devices.name()) {
@@ -176,6 +188,8 @@ ov::Any Plugin::get_property(const std::string& name, const ov::AnyMap&) const {
         return std::string("ggml");
     } else if (name == ov::device::capabilities.name()) {
         return std::vector<std::string>{};
+    } else if (name == ov::inference_num_threads.name() || name == "GGML_THREADS") {
+        return static_cast<int32_t>(RunnerConfig::parse(m_config).n_threads);
     }
     if (auto it = m_config.find(name); it != m_config.end()) {
         return it->second;
@@ -248,7 +262,9 @@ ov::Any CompiledModel::get_property(const std::string& name) const {
                                             ov::execution_devices,
                                             ov::loaded_from_cache,
                                             ov::optimal_number_of_infer_requests,
-                                            ov::PropertyName("GGML_BACKEND")};
+                                            ov::inference_num_threads,
+                                            ov::PropertyName("GGML_BACKEND"),
+                                            ov::PropertyName("GGML_THREADS")};
         for (const auto& [key, value] : runner_properties) {
             names.emplace_back(key);
         }
@@ -263,6 +279,8 @@ ov::Any CompiledModel::get_property(const std::string& name) const {
         return false;
     } else if (name == ov::optimal_number_of_infer_requests.name()) {
         return 1u;
+    } else if (name == ov::inference_num_threads.name() || name == "GGML_THREADS") {
+        return static_cast<int32_t>(m_template->n_threads());
     } else if (name == "GGML_BACKEND") {
         return m_template_runner->backend_name();
     }

@@ -65,6 +65,7 @@ struct RunnerConfig {
     std::vector<std::filesystem::path> buckets;  // GGML_BUCKETS: more graphs of the model (token counts, windows)
     std::filesystem::path cross;                      // GGML_CROSS: whisper cross-attention K/V graph
     bool paged = false;  // GGML_PAGED: decoder with GenAI's paged attention (continuous batching) interface
+    int n_threads = 0;   // GGML_THREADS / INFERENCE_NUM_THREADS: CPU threads (0 = auto physical cores)
 
     static RunnerConfig parse(const ov::AnyMap& properties);
 };
