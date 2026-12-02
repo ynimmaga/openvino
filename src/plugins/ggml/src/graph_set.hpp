@@ -71,10 +71,13 @@ public:
         return m_graphs;
     }
 
-    /// The graph for the next forward pass over `remaining` rows: the smallest token count that fits
-    /// them (else the largest), then the smallest window holding the slots that `slots_needed(rows)`
-    /// reports for that many rows. Throws when no window is large enough.
-    const Graph& pick(size_t remaining, const std::function<size_t(size_t rows)>& slots_needed) const;
+    /// The graph for the next forward pass over `remaining` rows: normally the smallest token count
+    /// that fits them (else the largest), allowing padding rows; when `exact_only` is true (recurrent
+    /// models), only token counts <= `remaining` are considered so no padding rows ever enter the
+    /// graph. Then picks the smallest window holding the slots `slots_needed(rows)` reports.
+    const Graph& pick(size_t remaining,
+                      const std::function<size_t(size_t rows)>& slots_needed,
+                      bool exact_only = false) const;
 
 private:
     std::vector<Graph> m_graphs;  // [0] is the main artifact

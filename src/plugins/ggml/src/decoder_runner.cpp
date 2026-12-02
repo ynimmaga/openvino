@@ -45,10 +45,19 @@ DecoderRunner::DecoderRunner(std::shared_ptr<GgmlModel> model, const RunnerConfi
     // window contains; sequence index i lives in slot m_scratch_slots + i.
     const auto all_inputs = main.input_names();
     m_recurrent = main.has_recurrent_state();
-    OPENVINO_ASSERT(!m_recurrent || m_graphs.max_tokens() == 1,
-                    "[GGML] recurrent models take 1-token graphs only: padding rows would enter the recurrent state (graph has ",
-                    m_graphs.max_tokens(),
-                    " rows)");
+    if (m_recurrent) {
+        bool has_full_single = false;
+        for (const auto& g : m_graphs.graphs()) {
+            if (g.tokens == 1 && g.n_kv == m_graphs.max_n_kv()) {
+                has_full_single = true;
+                break;
+            }
+        }
+        OPENVINO_ASSERT(has_full_single,
+                        "[GGML] recurrent models require a 1-token graph covering the full context (",
+                        m_graphs.max_n_kv(),
+                        " slots) for tail tokens and decode");
+    }
     {
         std::string arch;
         main.gguf_meta_str("general.architecture", arch);
@@ -74,7 +83,8 @@ DecoderRunner::DecoderRunner(std::shared_ptr<GgmlModel> model, const RunnerConfi
             OPENVINO_ASSERT(!m_ple.input.empty(), "[GGML] cannot find the n-gram embedding index input in the artifact");
         }
     }
-    m_scratch_slots = m_graphs.max_tokens() - 1;
+    // Recurrent models never pad a graph (exact_only=true), so they need no scratch KV slots.
+    m_scratch_slots = m_recurrent ? 0 : m_graphs.max_tokens() - 1;
     OPENVINO_ASSERT(m_scratch_slots < m_graphs.max_n_kv(), "[GGML] largest graph exceeds the context size");
     m_state = {std::make_shared<SequenceState>("ggml_kv_cache", m_cached), nullptr};
 
@@ -134,6 +144,12 @@ void DecoderRunner::forward(const Rows& rows, const GraphSet::Graph& graph) {
     m_active = model;
     const size_t bucket = graph.tokens;
     const size_t chunk = rows.positions.size();
+    OPENVINO_ASSERT(!m_recurrent || chunk == bucket,
+                    "[GGML] padding rows (",
+                    chunk,
+                    "/",
+                    bucket,
+                    ") must not enter recurrent state");
     const bool alibi = model->uses_alibi();
 
     // M-RoPE: the sections are stored one after another; a text token repeats its position in the first
@@ -334,11 +350,14 @@ void DecoderRunner::infer(const TensorMap& inputs, const TensorMap& outputs) {
     size_t done = 0;
     while (done < n_new) {
         const size_t first = past + done;
-        const auto& graph = m_graphs.pick(n_new - done, [&](size_t rows) {
-            // The ring needs at most U slots; once `first` passes U, only the full-width graph
-            // (n_kv == max_n_kv) covers the wrapped cells.
-            return m_scratch_slots + std::min(first + rows, usable);
-        });
+        const auto& graph = m_graphs.pick(
+            n_new - done,
+            [&](size_t rows) {
+                // The ring needs at most U slots; once `first` passes U, only the full-width graph
+                // (n_kv == max_n_kv) covers the wrapped cells.
+                return m_scratch_slots + std::min(first + rows, usable);
+            },
+            m_recurrent);
         const size_t chunk = std::min(n_new - done, graph.tokens);
         Rows rows;
         rows.first_index = first;

@@ -111,6 +111,8 @@ public:
 
     /// Recurrent state (Mamba conv/ssm, RWKV, ...) is folded from every token and cannot be rewound.
     bool has_recurrent_state() const;
+    /// True when `name` is a persistent cache or recurrent state leaf owned by this model.
+    bool is_persistent_state(const std::string& name) const;
     /// Zero all of it, to start a new sequence.
     void zero_recurrent_state();
 
