@@ -84,6 +84,12 @@ std::string EncoderRunner::backend_name() const {
     return m_graphs.front().model->backend_name();
 }
 
+void EncoderRunner::warmup() {
+    for (const auto& g : m_graphs) {
+        g.model->warmup();
+    }
+}
+
 void EncoderRunner::infer(const TensorMap& inputs, const TensorMap& outputs) {
     const auto shape = inputs.at("input_ids")->get_shape();
     OPENVINO_ASSERT(shape.size() == 2, "[GGML] encoder input_ids must be [batch, seq]");

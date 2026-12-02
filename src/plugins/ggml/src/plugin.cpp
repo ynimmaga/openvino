@@ -148,6 +148,9 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::filesystem:
     const RunnerConfig cfg = RunnerConfig::parse(merge_properties(m_config, properties));
     const auto base = weights_base(cfg);
     auto result = make_runner(model_path, cfg, base);
+    // Compile lazy backend pipelines (e.g. Vulkan shaders) up front on the template runner so the
+    // first inference pays no cold-start stall and per-request caches stay untouched.
+    result.runner->warmup();
     if (!base) {
         remember_weights(cfg, result.model);
     }

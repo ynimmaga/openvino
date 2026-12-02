@@ -69,6 +69,10 @@ std::string WhisperEncoderRunner::backend_name() const {
     return m_model->backend_name();
 }
 
+void WhisperEncoderRunner::warmup() {
+    m_model->warmup();
+}
+
 // ------------------------------------------------------------------------------------------- decoder
 
 WhisperDecoderRunner::WhisperDecoderRunner(std::shared_ptr<GgmlModel> model,
@@ -127,6 +131,11 @@ std::vector<ov::SoPtr<ov::IVariableState>> WhisperDecoderRunner::states() const 
 
 std::string WhisperDecoderRunner::backend_name() const {
     return m_model->backend_name();
+}
+
+void WhisperDecoderRunner::warmup() {
+    m_cross->warmup();
+    m_model->warmup();
 }
 
 void WhisperDecoderRunner::project_cross(const float* encoder_hidden_states, size_t size) {

@@ -22,6 +22,7 @@ public:
     std::vector<PortDesc> outputs() const override;
     void infer(const TensorMap& inputs, const TensorMap& outputs) override;
     std::string backend_name() const override;
+    void warmup() override;
 
 private:
     std::shared_ptr<GgmlModel> m_model;
@@ -42,6 +43,7 @@ public:
     void infer(const TensorMap& inputs, const TensorMap& outputs) override;
     std::vector<ov::SoPtr<ov::IVariableState>> states() const override;
     std::string backend_name() const override;
+    void warmup() override;
 
 private:
     void project_cross(const float* encoder_hidden_states, size_t size);

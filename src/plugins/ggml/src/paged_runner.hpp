@@ -37,6 +37,7 @@ public:
     /// KV_CACHE_MAX_BLOCKS: the block pool size, so GenAI's scheduler never hands out a block
     /// beyond the ggml cache.
     ov::AnyMap properties() const override;
+    void warmup() override;
 
 private:
     struct Row {

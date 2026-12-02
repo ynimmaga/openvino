@@ -132,6 +132,10 @@ public:
     /// Run one forward pass. Inputs must already be written via write_input().
     bool compute();
 
+    /// Trigger lazy backend compilation (e.g. Vulkan shader pipelines) by running the graph once
+    /// with its current inputs and synchronizing. No-op on the CPU backend; bypasses debug hooks.
+    void warmup();
+
     /// Copy `bytes` into the named graph input. Returns false if there is no such input --
     /// architectures differ in which of inp_tokens / inp_pos / inp_kv_idx / self_kq_mask they
     /// declare, so callers write opportunistically rather than assuming a fixed set.

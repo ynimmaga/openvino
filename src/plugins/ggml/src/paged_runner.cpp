@@ -83,6 +83,12 @@ std::string PagedDecoderRunner::backend_name() const {
     return m_graphs.main().backend_name();
 }
 
+void PagedDecoderRunner::warmup() {
+    for (const auto& g : m_graphs.graphs()) {
+        g.model->warmup();
+    }
+}
+
 void PagedDecoderRunner::sync_forked_blocks(const ov::SoPtr<ov::ITensor>& key_cache,
                                             const std::vector<int32_t>& blocks) {
     // Each bookkeeping block starts with (its own block id + 1); 0 marks a block GenAI has just
