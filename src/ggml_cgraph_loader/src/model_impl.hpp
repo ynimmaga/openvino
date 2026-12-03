@@ -171,8 +171,10 @@ struct GgmlModel::Impl {
         OPENVINO_ASSERT(gg, "[GGML] cannot read gguf: ", gguf_path);
         wbuf = ggml_backend_alloc_ctx_tensors(wctx, backend);
         // A failed allocation leaves the tensors of the chunks it already freed pointing at them.
-        OPENVINO_ASSERT(wbuf || !ggml_get_first_tensor(wctx), "[GGML] not enough memory on ",
-                        ggml_backend_name(backend), " for the weights of ", gguf_path);
+        if (!wbuf && ggml_get_first_tensor(wctx)) {
+            throw OutOfMemory(std::string("[GGML] not enough memory on ") + ggml_backend_name(backend) +
+                              " for the weights of " + gguf_path);
+        }
         FILE* f = fopen(gguf_path.c_str(), "rb");
         OPENVINO_ASSERT(f, "[GGML] cannot open: ", gguf_path);
         const size_t doff = gguf_get_data_offset(gg);
@@ -208,8 +210,10 @@ struct GgmlModel::Impl {
         // Every external may be shared with the base model, leaving nothing to allocate here.
         if (ggml_get_first_tensor(ctx_ext)) {
             ebuf = ggml_backend_alloc_ctx_tensors(ctx_ext, backend);
-            OPENVINO_ASSERT(ebuf, "[GGML] not enough memory on ", ggml_backend_name(backend),
-                            " for the KV caches and graph inputs");
+            if (!ebuf) {
+                throw OutOfMemory(std::string("[GGML] not enough memory on ") + ggml_backend_name(backend) +
+                                  " for the KV caches and graph inputs");
+            }
             // Backend memory is not cleared, and an input no runner writes must still hold valid indices.
             ggml_backend_buffer_clear(ebuf, 0);
         }
@@ -242,11 +246,14 @@ struct GgmlModel::Impl {
             apply_n_threads(cpu, n_threads);
             ggml_backend_t backends[2] = {backend, cpu};
             sched = ggml_backend_sched_new(backends, nullptr, 2, MAX_NODES, false, false);
-            OPENVINO_ASSERT(ggml_backend_sched_alloc_graph(sched, gf), "[GGML] graph allocation failed");
             fallback_ops.assign(unsupported_here.begin(), unsupported_here.end());
         } else {
             alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
-            OPENVINO_ASSERT(ggml_gallocr_alloc_graph(alloc, gf), "[GGML] graph allocation failed");
+        }
+        // Both allocators fail only when a compute buffer cannot be allocated.
+        if (sched ? !ggml_backend_sched_alloc_graph(sched, gf) : !ggml_gallocr_alloc_graph(alloc, gf)) {
+            throw OutOfMemory(std::string("[GGML] not enough memory on ") + ggml_backend_name(backend) +
+                              " for the graph's compute buffer");
         }
 
         for (const auto& c : constants) {
