@@ -4,6 +4,7 @@
 
 #include "plugin.hpp"
 
+#include <cstdio>
 #include <filesystem>
 
 #include "openvino/core/model.hpp"
@@ -145,12 +146,27 @@ void Plugin::remember_weights(const RunnerConfig& config,
 
 std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::filesystem::path& model_path,
                                                           const ov::AnyMap& properties) const {
-    const RunnerConfig cfg = RunnerConfig::parse(merge_properties(m_config, properties));
-    const auto base = weights_base(cfg);
-    auto result = make_runner(model_path, cfg, base);
-    // Compile lazy backend pipelines (e.g. Vulkan shaders) up front on the template runner so the
-    // first inference pays no cold-start stall and per-request caches stay untouched.
-    result.runner->warmup();
+    RunnerConfig cfg = RunnerConfig::parse(merge_properties(m_config, properties));
+    auto base = weights_base(cfg);
+    RunnerResult result;
+    try {
+        result = make_runner(model_path, cfg, base);
+        // Compile lazy backend pipelines (e.g. Vulkan shaders) up front on the template runner so the
+        // first inference pays no cold-start stall and per-request caches stay untouched.
+        result.runner->warmup();
+    } catch (const ggml_cgraph_loader::OutOfMemory& e) {
+        if (cfg.backend == "CPU") {
+            throw;
+        }
+        // A model the device cannot hold runs on the CPU backend; GGML_BACKEND then reports "CPU".
+        // shortcut: per-request runners (InferRequest) that run out of memory still throw; and the
+        // upload is registered under the CPU key, so another artifact of the same GGUF tries the
+        // device again first.
+        std::fprintf(stderr, "%s; compiling %s on the CPU backend instead\n", e.what(), model_path.string().c_str());
+        cfg.backend = "CPU";
+        base = weights_base(cfg);
+        result = make_runner(model_path, cfg, base);
+    }
     if (!base) {
         remember_weights(cfg, result.model);
     }
