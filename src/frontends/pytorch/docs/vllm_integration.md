@@ -29,13 +29,14 @@ for graphs and options without the vLLM markers.
 
 ```
 vllm.general_plugins entry point -> plugin.register()
-  patches CPUModelRunner.load_model, reload_weights, CPUWorker.finish_weight_update
+  patches the Model Runner V2 CPUModelRunner.load_model / reload_weights, CPUWorker.finish_weight_update,
+  CpuPlatform.check_and_update_config and init_kv_cache; if a runner patch fails, OV runs raise at config time
 
 CPUModelRunner.load_model (patched)
-  1. load weights with the SGL kernel disabled
+  1. load weights with the SGL kernel disabled; vLLM's own stock torch.compile is skipped for OV runs
   2. options = {"aot_autograd": True, "vllm": True, "model_id": N, "default_float_type": model dtype}
   3. _own_kv_cache_update: attention layers report forward_includes_kv_cache_update=True
-  4. install the fused sampler, widen the CPU affinity, raise the dynamo cache limit
+  4. widen the CPU affinity, raise the dynamo cache limit
   5. model.forward = torch.compile(model.forward, backend="openvino", options=options)
   6. optionally compile lm_head on OpenVINO (OV_LM_HEAD=1)
 
@@ -88,7 +89,8 @@ can't translate. `maybe_rewrite_paged_attention` replaces them before partitioni
 | `_C.cpu_fused_moe` | A tiled MoE block in aten ops | Three `GatherMatmul`s (CPU `ConvertTiledMoeBlockTo3GatherMatmuls`) |
 
 `scale` and `kv_sharing_target` are read from the live layer (`layer.impl.scale`,
-`layer.kv_sharing_target_layer_name`). A failing GDN or MoE rewrite leaves those call sites on vLLM's operation;
+`layer.kv_sharing_target_layer_name`). A KV-sharing layer passes `key=value=None`, so the rewrite gives it the k/v
+of its target. A failing GDN or MoE rewrite leaves those call sites on vLLM's operation;
 the attention rewrite is mandatory when OV owns the KV-cache write (below).
 
 ## KV-cache ownership
