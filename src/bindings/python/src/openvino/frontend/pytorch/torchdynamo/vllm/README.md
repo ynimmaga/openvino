@@ -32,25 +32,15 @@ Exercised on the following stack:
 | Device | x86-64 CPU | AMX-BF16 (Sapphire Rapids+) for the bf16 compute path; older/smaller CPUs fall back to f32, see Precision. GPU and NPU: see [Device support](#device-support) |
 | OS | Linux 5.15+ / glibc 2.34+ | THP=madvise |
 | Python | 3.11 | 3.10 also works |
-| vLLM | `vllm-cpu` 0.28.0 | v1 engine; CPU wheel |
-| PyTorch | 2.13.0+cpu | pulled in by `vllm-cpu`, do not pin separately |
+| vLLM | `vllm-cpu` 0.34.0 | v1 engine, Model Runner V2; CPU wheel plus triton-cpu |
+| PyTorch | 2.14.0+cpu | pulled in by `vllm-cpu`, do not pin separately |
 | OpenVINO | 2026.5.0 | `vllm_dev` branch until this integration merges |
 
 ### Supported vLLM versions
 
-All four are exercised on this branch and produce identical output.
-`vllm-cpu` declares an exact `torch==` pin, so you never choose a PyTorch
-version yourself:
-
-| `vllm-cpu` | PyTorch pulled in | `compilation_config` key |
-|---|---|---|
-| 0.25.0 | 2.11.0+cpu | `mode` (0.25.x also accepted `level=3`) |
-| 0.26.0 | 2.11.0+cpu | `mode` |
-| 0.27.1 | 2.13.0+cpu | `mode` |
-| 0.28.0 | 2.13.0+cpu | `mode` |
-
-Newer is recommended. There is no vLLM release that uses torch 2.12 —
-0.26 → 0.27 jumps straight from 2.11 to 2.13.
+`vllm-cpu` 0.34.0. The plugin hooks Model Runner V2, the only runner since 0.34; older releases ran this
+configuration on Model Runner V1, which it no longer patches. `vllm-cpu` declares an exact `torch==` pin, so you never
+choose a PyTorch version yourself.
 
 ## Install
 
@@ -68,8 +58,10 @@ One command. The PyTorch CPU index has to be reachable because `vllm-cpu`
 pins the `+cpu` local-version build of torch; PyPI alone cannot satisfy it.
 
 ```bash
-python -m pip install "vllm-cpu==0.28.0" \
+python -m pip install "vllm-cpu==0.34.0" \
     --extra-index-url https://download.pytorch.org/whl/cpu
+# vLLM needs triton-cpu on x86 but its PyPI wheel can't depend on it (Python 3.11 wheel shown).
+python -m pip install "triton @ https://github.com/triton-lang/triton-cpu/releases/download/v3.8.0/triton-3.8.0+cpu-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl"
 ```
 
 Do **not** install torch first and do not pass `--index-url` (which
@@ -275,7 +267,7 @@ also sizes the KV cache to 4 GiB unless `VLLM_CPU_KVCACHE_SPACE` or
 
 | Variable | Default | Effect |
 |---|---|---|
-| `OV_LAZY_KVCACHE` | `0` | When `1`, allocate the KV-cache pool with `torch.empty` instead of vLLM's default `torch.zeros`, so pages commit as blocks are actually written instead of all at once at startup. Saves ~`VLLM_CPU_KVCACHE_SPACE` GiB of RSS (the whole configured pool, since `torch.zeros` on CPU eagerly memsets every page). Safe because PagedAttention always writes a block before reading it. Verified byte-identical output (batching, prefix caching, block churn, long sequences, float32) plus the full test suite, both with this on and off. Opt-in since it patches vLLM's own `GPUModelRunner._allocate_kv_cache_tensors`, not something owned by this plugin. |
+| `OV_LAZY_KVCACHE` | `0` | When `1`, allocate the KV-cache pool with `torch.empty` instead of vLLM's default `torch.zeros`, so pages commit as blocks are actually written instead of all at once at startup. Saves ~`VLLM_CPU_KVCACHE_SPACE` GiB of RSS (the whole configured pool, since `torch.zeros` on CPU eagerly memsets every page). Safe because PagedAttention always writes a block before reading it. Verified byte-identical output (batching, prefix caching, block churn, long sequences, float32) plus the full test suite, both with this on and off. Opt-in since it wraps vLLM's own `init_kv_cache` (passing an `allocate=` callback), not something owned by this plugin. |
 | `OV_LM_HEAD` | `0` | When `1`, compile `lm_head` on OV instead of leaving it on torch/oneDNN. `lm_head` runs outside the compiled graph (vLLM calls `compute_logits()` separately), so on torch it is governed by `OMP_NUM_THREADS`, and at 1–2 threads it costs far more than it needs to; on OV that dependency disappears. Off by default anyway: the OV path adds a second compiled model whose InferRequest is invoked between main-graph infers, and that interleaving roughly doubles the **main graph's** per-step time — a larger loss than the `OMP_NUM_THREADS` mistuning it avoids. Not caused by the lm_head kernel, and not fixable by capping the second model's threads, disabling its pinning, or sharing one `ov.Core`. Enable it where `OMP_NUM_THREADS` cannot be tuned per model and per machine. |
 | `OV_FAST_INFER` | `1` (set by plugin) | Bypass the `_data_dispatch` dict walk in `req.infer()`; use `set_tensor(port, ...)` directly and cache the `ov.Tensor` wrappers and output views per `id(InferRequest)`. Falls back to the slow path on any error. Set `0` to disable. |
 | `OV_NATIVE_SAMPLER` | `0` | When `1`, use a native OV opset13 graph for sampling (topk + softmax + Gumbel-max), bypassing the `torch.compile(backend="openvino")` layer. Trade-off: skips top_p rejection (pure Gumbel-max over top-k values). No effect on greedy. |
@@ -450,7 +442,7 @@ beam search, speculative decoding, prefix caching, custom logits processors).
 | `paged_attention.py` | Custom `torch.ops.ov_ext.paged_attention` op + FX rewrite that converts vLLM's `auto_functionalized_v2(unified_attention_with_output, ...)` HOP nodes into it, so the OV pytorch frontend translates the call to `PagedAttentionExtension`. |
 | `side_channel.py` | At infer time, binds the `__pa__<layer>__<field>` Parameters (KV cache, block tables, past_lens, ...) from `vllm.forward_context.get_forward_context()`. |
 | `lm_head.py` | Optional OV-compiled `lm_head`, gated on `OV_LM_HEAD`. |
-| `sampler.py` | Optional OV-fused fast path for `vllm.v1.sample.sampler.Sampler`. |
+| `sampler.py` | Optional OV-fused fast path for Model Runner V1's `vllm.v1.sample.sampler.Sampler`; inactive on vLLM >= 0.34. |
 | `preset.py` | `options["vllm"] = True` mega-preset that expands into per-flag defaults plus OV CPU-config defaults. |
 | `compile_hooks.py` / `runtime_hooks.py` | Helpers called from the generic `torchdynamo/compile.py` and `torchdynamo/execute.py` so the standalone `torch.compile(backend="openvino")` path stays free of vLLM-specific code. |
 | `scripts/bench_run.py` | Manual A/B: runs the same prompt through vLLM eager and vLLM+OV, compares output text and reports steady-state throughput. |

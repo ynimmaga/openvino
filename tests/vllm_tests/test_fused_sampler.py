@@ -10,6 +10,9 @@ No generation test reaches it (TinyLlama is below the vocab gate and decodes gre
 import pytest
 import torch
 
+# Model Runner V1 sampler; vLLM 0.34 removed it, and the fused path has no MRV2 hook yet.
+pytest.importorskip("vllm.v1.sample.sampler")
+
 from vllm.v1.sample.logits_processor import LogitsProcessors
 from vllm.v1.sample.metadata import SamplingMetadata
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch

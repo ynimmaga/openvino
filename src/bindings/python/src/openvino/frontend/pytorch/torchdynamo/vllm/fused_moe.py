@@ -40,7 +40,7 @@ def clear_weight_caches() -> None:
 def _unpack_permutation(rows: int, cols: int, isa: str) -> "torch.Tensor | None":
     """Source index per packed position of a [rows, cols] expert weight; None if the pack isn't a permutation."""
     import torch
-    import vllm._custom_ops as ops
+    import vllm._cpu_ops as ops
     key = (rows, cols, isa)
     if key not in _perm_cache:
         _perm_cache[key] = packing_permutation(lambda t: ops.cpu_prepack_moe_weight(t, isa),
