@@ -59,6 +59,12 @@ CASES = {
              mamba_ssm_dtype="float32", mtp_num_hidden_layers=0, rope_parameters=_QWEN3_5_ROPE),
         "bfloat16", 32, (12, 33), 0.15, "PagedGatedDeltaNet"),
 }
+# Gemma 4 KV-shared layers project only q and pass no k/v to attention; PA must take their target's.
+CASES["gemma4_kv_shared"] = (
+    "gemma4_text",
+    dict(CASES["gemma4_moe_gelu_tanh"][1], num_hidden_layers=4, layer_types=["sliding_attention", "full_attention"] * 2,
+         num_kv_shared_layers=2),
+    "float32", 64, (5, 34), 1e-3, "PagedAttention")
 
 
 def _prompt(seed, length):
