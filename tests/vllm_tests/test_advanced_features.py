@@ -2,7 +2,7 @@
 # Copyright (C) 2018-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
-"""vLLM features beyond plain decoding work through OV, also those that fall back to vLLM's Python sampler.
+"""vLLM features beyond plain decoding work through OV.
 
 The tests share one LLM per module: building one costs about a minute, and its memory stays flat as shapes are added.
 """
@@ -41,7 +41,7 @@ class _BanTokenLogitsProcessor(LogitsProcessor):
 
 @pytest.fixture(scope="module")
 def llm():
-    """Every test here runs greedy or on the Python sampler, so the logits processor changes nothing for the others."""
+    """Only requests that set ban_token_id are affected by the logits processor, so the other tests can share it."""
     llm = new_openvino_llm(logits_processors=[_BanTokenLogitsProcessor])
     yield llm
     del llm

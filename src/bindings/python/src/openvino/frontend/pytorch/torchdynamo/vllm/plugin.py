@@ -181,7 +181,7 @@ def _rebuild_ov_model(runner: Any, model: "torch.nn.Module") -> None:
         import torch
         from openvino.frontend.pytorch.torchdynamo import execute
         execute.clear_caches()
-        # Dynamo's cached frames hold the old OV graphs; the sampler recompiles on first use.
+        # Dynamo's cached frames hold the old OV graphs.
         torch._dynamo.reset()
         options = dict(model._ov_compile_options, model_id=next(_next_model_id))
         _compile_ov_forward(model, options)
@@ -268,13 +268,6 @@ def _patch_cpu_model_runner() -> None:
             except Exception as _e:
                 logger.debug(
                     "[OV plugin] kv_cache_update suppression skipped: %s", _e)
-
-        # Here, not in register(), so eager/inductor workers keep vLLM's sampler.
-        try:
-            from openvino.frontend.pytorch.torchdynamo.vllm import sampler as _vs
-            _vs.install()
-        except Exception as _e:
-            logger.debug("[OV plugin] sampler install skipped: %s", _e)
 
         try:
             import openvino.torch  # registers the backend
