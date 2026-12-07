@@ -29,11 +29,13 @@ WhisperEncoderRunner::WhisperEncoderRunner(std::shared_ptr<GgmlModel> model) : m
     m_n_mels = meta(*m_model, "whisper.n_mels");
     m_n_ctx = meta(*m_model, "whisper.n_audio_ctx");
     m_n_state = meta(*m_model, "whisper.n_audio_state");
-    m_frames = m_model->input_size("mel") / m_n_mels;
+    const InputPlan plan(*m_model, "WhisperEncoderRunner", {InputKind::AudioFeatures});
+    const BoundInput& mel = plan.require(InputKind::AudioFeatures);
+    m_mel = mel.name;
+    m_frames = mel.size / m_n_mels;
     OPENVINO_ASSERT(m_model->output_size() == m_n_ctx * m_n_state,
                     "[GGML] whisper encoder artifact must end at the encoder output; "
                     "dump it with SPLIT_CROSS=1");
-    validate_claimed_inputs(*m_model, {"mel"}, "WhisperEncoderRunner");
 }
 
 std::vector<PortDesc> WhisperEncoderRunner::inputs() const {
@@ -57,7 +59,7 @@ void WhisperEncoderRunner::infer(const TensorMap& inputs, const TensorMap& outpu
                     m_frames,
                     "], got ",
                     features->get_shape());
-    OPENVINO_ASSERT(m_model->write_input("mel", features->data(), features->get_byte_size()),
+    OPENVINO_ASSERT(m_model->write_input(m_mel, features->data(), features->get_byte_size()),
                     "[GGML] whisper encoder artifact has no mel input");
     OPENVINO_ASSERT(m_model->compute(), "[GGML] whisper encoder compute failed");
     auto& hidden = outputs.at("last_hidden_state");
@@ -78,12 +80,27 @@ void WhisperEncoderRunner::warmup() {
 WhisperDecoderRunner::WhisperDecoderRunner(std::shared_ptr<GgmlModel> model,
                                            std::shared_ptr<GgmlModel> cross)
     : m_model(std::move(model)), m_cross(std::move(cross)) {
-    m_n_kv = m_model->input_size("KQ_mask");
+    const InputPlan plan(*m_model,
+                         "WhisperDecoderRunner",
+                         {InputKind::TokenIds, InputKind::LearnedPositions, InputKind::KvIdx, InputKind::CausalMask});
+    m_tokens = plan.require(InputKind::TokenIds).name;
+    m_position = plan.require(InputKind::LearnedPositions).name;
+    m_kv_idx = plan.require(InputKind::KvIdx).name;
+    const BoundInput& mask = plan.require(InputKind::CausalMask);
+    OPENVINO_ASSERT(mask.type == "f32" && mask.window == 0 && !mask.alibi,
+                    "[GGML] WhisperDecoderRunner fills a full-causal f32 mask; ",
+                    mask.name,
+                    " is ",
+                    mask.type);
+    m_kq_mask = mask.name;
+    m_n_kv = mask.size;
+    const InputPlan cross_plan(*m_cross, "WhisperDecoderRunner(cross)", {InputKind::EncoderStates});
+    m_embd_enc = cross_plan.require(InputKind::EncoderStates).name;
     m_n_text_ctx = meta(*m_model, "whisper.n_text_ctx");
     m_n_audio_ctx = meta(*m_model, "whisper.n_audio_ctx");
     m_n_state = meta(*m_model, "whisper.n_audio_state");
     m_vocab = m_model->logits_size();
-    OPENVINO_ASSERT(m_cross->input_size("embd_enc") == m_n_audio_ctx * m_n_state,
+    OPENVINO_ASSERT(m_cross->input_size(m_embd_enc) == m_n_audio_ctx * m_n_state,
                     "[GGML] whisper cross artifact does not take the encoder output as embd_enc");
     m_state = {std::make_shared<SequenceState>("ggml_kv_cache", m_cached), nullptr};
 
@@ -100,10 +117,6 @@ WhisperDecoderRunner::WhisperDecoderRunner(std::shared_ptr<GgmlModel> model,
         m_frames_padded = m_model->named_output_size(m_scores[0]) / m_n_head;
         OPENVINO_ASSERT(m_frames_padded >= m_n_audio_ctx, "[GGML] cross-attention scores cover too few frames");
     }
-    validate_claimed_inputs(*m_model,
-                            {"embd", "position", "inp_kv_idx", "KQ_mask", "cache_k_cross", "cache_v_cross"},
-                            "WhisperDecoderRunner");
-    validate_claimed_inputs(*m_cross, {"embd_enc"}, "WhisperDecoderRunner(cross)");
 }
 
 std::vector<PortDesc> WhisperDecoderRunner::inputs() const {
@@ -140,7 +153,7 @@ void WhisperDecoderRunner::warmup() {
 
 void WhisperDecoderRunner::project_cross(const float* encoder_hidden_states, size_t size) {
     OPENVINO_ASSERT(size == m_n_audio_ctx * m_n_state, "[GGML] encoder_hidden_states has ", size, " elements");
-    m_cross->write_input("embd_enc", encoder_hidden_states, size * sizeof(float));
+    m_cross->write_input(m_embd_enc, encoder_hidden_states, size * sizeof(float));
     OPENVINO_ASSERT(m_cross->compute(), "[GGML] whisper cross K/V compute failed");
     // The cross and decoder graphs own separate copies of the cross caches: a host round trip of a
     // few MB, once per audio window.
@@ -185,10 +198,10 @@ void WhisperDecoderRunner::infer(const TensorMap& inputs, const TensorMap& outpu
         const int64_t slot = pos;
         m_mask.assign(m_n_kv, -std::numeric_limits<float>::infinity());
         std::fill(m_mask.begin(), m_mask.begin() + pos + 1, 0.0f);
-        m_model->write_input("embd", &token, sizeof(token));
-        m_model->write_input("position", &pos, sizeof(pos));
-        m_model->write_input("inp_kv_idx", &slot, sizeof(slot));
-        m_model->write_input("KQ_mask", m_mask.data(), m_mask.size() * sizeof(float));
+        m_model->write_input(m_tokens, &token, sizeof(token));
+        m_model->write_input(m_position, &pos, sizeof(pos));
+        m_model->write_input(m_kv_idx, &slot, sizeof(slot));
+        m_model->write_input(m_kq_mask, m_mask.data(), m_mask.size() * sizeof(float));
         OPENVINO_ASSERT(m_model->compute(), "[GGML] whisper decoder compute failed at position ", pos);
         for (const auto& name : m_scores) {
             m_score_buf.resize(m_n_head * m_frames_padded);

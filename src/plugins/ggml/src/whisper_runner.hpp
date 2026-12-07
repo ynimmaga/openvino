@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "input_recipes.hpp"
 #include "openvino/ggml_cgraph_loader/ggml_model.hpp"
 #include "runner.hpp"
 
@@ -26,6 +27,7 @@ public:
 
 private:
     std::shared_ptr<GgmlModel> m_model;
+    std::string m_mel;  // the "audio_features" input
     size_t m_n_mels = 0, m_frames = 0, m_n_ctx = 0, m_n_state = 0;
 };
 
@@ -50,6 +52,8 @@ private:
 
     std::shared_ptr<GgmlModel> m_model;
     std::shared_ptr<GgmlModel> m_cross;
+    // the decoder's inputs (token_ids, learned_positions, kv_idx, causal_mask) and the cross graph's encoder_states
+    std::string m_tokens, m_position, m_kv_idx, m_kq_mask, m_embd_enc;
     std::vector<uint8_t> m_cross_buf;
     std::vector<float> m_mask;
     size_t m_n_kv = 0, m_n_text_ctx = 0, m_n_audio_ctx = 0, m_n_state = 0, m_vocab = 0;

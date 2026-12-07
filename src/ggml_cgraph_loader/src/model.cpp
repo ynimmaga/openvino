@@ -220,11 +220,6 @@ size_t GgmlModel::input_size(const std::string& name) const {
     return it == m_impl->out.externals.end() ? 0 : static_cast<size_t>(ggml_nelements(it->second));
 }
 
-int GgmlModel::mask_window(const std::string& name) const {
-    const auto it = m_impl->swa_window.find(name);
-    return it == m_impl->swa_window.end() ? 0 : it->second;
-}
-
 const ProducerInfo& GgmlModel::producer() const {
     return m_impl->producer;
 }
@@ -238,31 +233,12 @@ std::vector<std::string> GgmlModel::input_names() const {
     return names;
 }
 
-std::vector<UnboundInputInfo> GgmlModel::find_unbound_inputs(const std::set<std::string>& claimed_names) const {
-    std::vector<UnboundInputInfo> unbound;
-    for (const auto& rec : m_impl->graph_inputs) {
-        bool bound = claimed_names.count(rec.name) > 0;
-        std::vector<std::string> aliases;
-        for (const auto& [alias, tensor] : m_impl->out.externals) {
-            if (tensor == rec.tensor) {
-                aliases.push_back(alias);
-                if (claimed_names.count(alias) > 0) {
-                    bound = true;
-                }
-            }
-        }
-        if (!bound) {
-            UnboundInputInfo info;
-            info.id = rec.id;
-            info.name = rec.name;
-            info.aliases = std::move(aliases);
-            for (int d = 0; d < 4; d++) {
-                info.ne[d] = rec.ne[d];
-            }
-            unbound.push_back(std::move(info));
-        }
-    }
-    return unbound;
+const std::vector<InputRecipe>& GgmlModel::input_recipes() const {
+    return m_impl->input_recipes;
+}
+
+size_t GgmlModel::token_count() const {
+    return m_impl->n_tokens;
 }
 
 size_t GgmlModel::logits_size() const {
@@ -458,10 +434,6 @@ const std::set<std::string>& GgmlModel::unsupported_ops() const {
 
 size_t GgmlModel::node_count() const {
     return static_cast<size_t>(ggml_graph_n_nodes(m_impl->gf));
-}
-
-bool GgmlModel::uses_alibi() const {
-    return m_impl->alibi;
 }
 
 std::string GgmlModel::backend_name() const {

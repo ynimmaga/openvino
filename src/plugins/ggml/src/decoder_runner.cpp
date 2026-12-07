@@ -10,7 +10,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <set>
 
 #include "openvino/core/except.hpp"
 #include "sequence_state.hpp"
@@ -22,28 +24,45 @@ namespace {
 
 constexpr uint16_t FP16_NEG_INF = 0xFC00;
 
-bool starts_with(const std::string& s, const char* prefix) {
-    return s.rfind(prefix, 0) == 0;
-}
-
-bool is_mask_input(const std::string& name) {
-    return starts_with(name, "self_kq_mask") || starts_with(name, "attn_inp_kq_mask");
-}
+// The input recipe kinds the stateful decoder fills.
+const std::set<InputKind> DECODER_INPUTS{InputKind::TokenIds,
+                                         InputKind::Embeddings,
+                                         InputKind::Zeros,
+                                         InputKind::Positions,
+                                         InputKind::KvIdx,
+                                         InputKind::OutIds,
+                                         InputKind::CausalMask,
+                                         InputKind::AttnTempScale,
+                                         InputKind::NgramPleHash,
+                                         InputKind::RecurrentStateCopy};
 
 }  // namespace
 
 DecoderRunner::DecoderRunner(std::shared_ptr<GgmlModel> model, const RunnerConfig& config)
-    : m_graphs(std::move(model), config) {
+    : m_graphs(std::move(model), config, "DecoderRunner", DECODER_INPUTS) {
     const auto& main = m_graphs.main();
+    const auto& plan = m_graphs.graphs().front().plan;
     m_vocab = main.logits_size();
-    const auto names = main.input_names();
-    m_embeds = std::find(names.begin(), names.end(), "embd") != names.end();
-    if (m_embeds) {
-        m_hidden = main.input_size("embd") / m_graphs.graphs().front().tokens;
+    if (const BoundInput* embd = plan.find(InputKind::Embeddings)) {
+        m_embeds = true;
+        m_hidden = static_cast<size_t>(embd->hidden);
+    }
+    m_ple = plan.has(InputKind::NgramPleHash);
+    for (const auto& g : m_graphs.graphs()) {
+        OPENVINO_ASSERT(g.plan.has(InputKind::Embeddings) == m_embeds,
+                        "[GGML] all decoder graphs must take the same input (token ids or embeddings)");
+        OPENVINO_ASSERT(!m_embeds || (!g.plan.has(InputKind::TokenIds) && !g.plan.has(InputKind::NgramPleHash)),
+                        "[GGML] a decoder taking embeddings cannot also take token ids or n-gram embeddings");
+        for (const auto& in : g.plan.inputs()) {
+            OPENVINO_ASSERT(in.kind != InputKind::CausalMask || in.type == "f16",
+                            "[GGML] DecoderRunner fills f16 attention masks; input ",
+                            in.name,
+                            " is ",
+                            in.type);
+        }
     }
     // Padding rows of a partially filled graph write their K/V to the bottom slots, which every
     // window contains; sequence index i lives in slot m_scratch_slots + i.
-    const auto all_inputs = main.input_names();
     m_recurrent = main.has_recurrent_state();
     if (m_recurrent) {
         bool has_full_single = false;
@@ -58,49 +77,10 @@ DecoderRunner::DecoderRunner(std::shared_ptr<GgmlModel> model, const RunnerConfi
                         m_graphs.max_n_kv(),
                         " slots) for tail tokens and decode");
     }
-    {
-        std::string arch;
-        main.gguf_meta_str("general.architecture", arch);
-        int32_t ngram = 0, per_gram = 0, eos = 0;
-        if (main.gguf_meta_i32(arch + ".ple.ngram_size", ngram) && ngram > 1) {
-            main.gguf_meta_i32(arch + ".ple.heads_per_ngram", per_gram);
-            main.gguf_meta_i32(arch + ".ple.eos_token_id", eos);
-            OPENVINO_ASSERT(main.gguf_meta_u64_array(arch + ".ple.layer_multipliers", m_ple.multipliers) &&
-                                main.gguf_meta_u64_array(arch + ".ple.head_offsets", m_ple.offsets) &&
-                                main.gguf_meta_u64_array(arch + ".ple.head_vocab_sizes", m_ple.vocab),
-                            "[GGML] the GGUF declares n-gram embeddings but not their hash tables");
-            m_ple.ngram = ngram;
-            m_ple.per_gram = per_gram;
-            m_ple.eos = eos;
-            m_ple.n_heads = (ngram - 1) * per_gram;
-            // the index input is the one i32 graph input of n_heads * rows values that has no name of its own
-            for (const auto& name : names) {
-                if (starts_with(name, "leaf_") &&
-                    main.input_size(name) == static_cast<size_t>(m_ple.n_heads) * m_graphs.graphs().front().tokens) {
-                    m_ple.input = name;
-                }
-            }
-            OPENVINO_ASSERT(!m_ple.input.empty(), "[GGML] cannot find the n-gram embedding index input in the artifact");
-        }
-    }
     // Recurrent models never pad a graph (exact_only=true), so they need no scratch KV slots.
     m_scratch_slots = m_recurrent ? 0 : m_graphs.max_tokens() - 1;
     OPENVINO_ASSERT(m_scratch_slots < m_graphs.max_n_kv(), "[GGML] largest graph exceeds the context size");
     m_state = {std::make_shared<SequenceState>("ggml_kv_cache", m_cached), nullptr};
-
-    for (const auto& g : m_graphs.graphs()) {
-        std::set<std::string> claimed{"embd", "inp_pos", "inp_out_ids", "inp_attn_scale", "rs_s_copy"};
-        if (!m_ple.input.empty()) {
-            claimed.insert(m_ple.input);
-        }
-        for (const auto& name : g.model->input_names()) {
-            if (starts_with(name, "inp_tokens") || starts_with(name, "inp_mixed") ||
-                starts_with(name, "inp_kv_idx") || is_mask_input(name)) {
-                claimed.insert(name);
-            }
-        }
-        validate_claimed_inputs(*g.model, claimed, "DecoderRunner");
-    }
 }
 
 std::vector<PortDesc> DecoderRunner::inputs() const {
@@ -156,89 +136,66 @@ void DecoderRunner::forward(const Rows& rows, const GraphSet::Graph& graph) {
                     "/",
                     bucket,
                     ") must not enter recurrent state");
-    const bool alibi = model->uses_alibi();
 
-    // M-RoPE: the sections are stored one after another; a text token repeats its position in the first
-    // three and has 0 in a fourth.
-    const size_t n_pos = GraphSet::positions_per_token(*model);
     const size_t U = kv_capacity();
-    std::vector<int32_t> pos(bucket * n_pos, 0);
     std::vector<int64_t> slot(bucket, 0);
     for (size_t i = 0; i < chunk; i++) {
-        for (size_t j = 0; j < n_pos; j++) {
-            // llama.cpp: a text token's four M-RoPE streams are [pos, pos, pos, 0]
-            pos[j * bucket + i] = (n_pos == 4 && j == 3) ? 0 : rows.positions[i];
-        }
         // Ring: positions are absolute, slots wrap once the sequence outgrows the cache.
-        const size_t q = rows.first_index + i;
-        slot[i] = static_cast<int64_t>(m_scratch_slots + q % U);
+        slot[i] = static_cast<int64_t>(m_scratch_slots + (rows.first_index + i) % U);
     }
     for (size_t i = chunk; i < bucket; i++) {
         slot[i] = static_cast<int64_t>(i - chunk);
     }
-    if (m_embeds) {
-        std::vector<float> embd(bucket * m_hidden, 0.0f);
-        std::memcpy(embd.data(), rows.embeds, chunk * m_hidden * sizeof(float));
-        model->write_input("embd", embd.data(), embd.size() * sizeof(float));
-    } else {
-        std::vector<int32_t> tok(bucket, 0);
-        for (size_t i = 0; i < chunk; i++) {
-            tok[i] = static_cast<int32_t>(rows.tokens[i]);
-        }
-        for (const auto& name : model->input_names()) {
-            if (starts_with(name, "inp_tokens")) {  // every token-id input carries the same ids
-                model->write_input(name, tok.data(), tok.size() * sizeof(int32_t));
+    for (const auto& in : graph.plan.inputs()) {
+        switch (in.kind) {
+        case InputKind::TokenIds: {
+            std::vector<int32_t> tok(bucket, 0);
+            for (size_t i = 0; i < chunk; i++) {
+                tok[i] = static_cast<int32_t>(rows.tokens[i]);
             }
+            model->write_input(in.name, tok.data(), tok.size() * sizeof(int32_t));
+            break;
         }
-    }
-    // llama.cpp's mixed token/embedding path is built into every graph but selected away for token batches;
-    // its inputs still need in-range values (slot 0, token 0) so SET_ROWS and GET_ROWS stay valid.
-    for (const auto& name : model->input_names()) {
-        if (starts_with(name, "inp_mixed")) {
-            const std::vector<uint8_t> zeros(model->input_nbytes(name), 0);
-            model->write_input(name, zeros.data(), zeros.size());
+        case InputKind::Embeddings: {
+            std::vector<float> embd(bucket * m_hidden, 0.0f);
+            std::memcpy(embd.data(), rows.embeds, chunk * m_hidden * sizeof(float));
+            model->write_input(in.name, embd.data(), embd.size() * sizeof(float));
+            break;
         }
-    }
-    if (!m_ple.input.empty()) {
-        // llama.cpp's llm_graph_input_qwen4exp_ple: hash the token with its predecessors (an EOS, or the
-        // start of the sequence, cuts the context) for each n-gram size and head
-        const int64_t n_prev = m_ple.ngram - 1;
-        std::vector<int32_t> idx(static_cast<size_t>(m_ple.n_heads) * bucket, 0);
-        for (size_t i = 0; i < chunk; i++) {
-            const int64_t at = static_cast<int64_t>(rows.first_index + i);
-            std::vector<int64_t> ctx(m_ple.ngram);
-            ctx[0] = m_history[at];
-            bool cut = false;
-            for (int64_t s = 1; s <= n_prev; s++) {
-                const int64_t t = (cut || at - s < 0) ? -1 : m_history[at - s];
-                cut = cut || t < 0 || t == m_ple.eos;
-                ctx[s] = cut ? m_ple.eos : t;
+        case InputKind::Zeros:
+        case InputKind::RecurrentStateCopy: {
+            // An index nothing reads only has to be in range; the one sequence owns recurrent-state row 0.
+            const std::vector<uint8_t> zeros(model->input_nbytes(in.name), 0);
+            model->write_input(in.name, zeros.data(), zeros.size());
+            break;
+        }
+        case InputKind::Positions: {
+            const auto pos = rope_positions(in, rows.positions.data(), chunk, bucket);
+            model->write_input(in.name, pos.data(), pos.size() * sizeof(int32_t));
+            break;
+        }
+        case InputKind::AttnTempScale: {
+            std::vector<float> scale(in.size, 1.0f);  // padding rows get 1
+            for (size_t i = 0; i < chunk && i < scale.size(); i++) {
+                scale[i] = attn_temp_scale(in, rows.positions[i]);
             }
-            for (int64_t n = 2; n <= m_ple.ngram; n++) {
-                uint64_t mixed = static_cast<uint64_t>(ctx[0]) * m_ple.multipliers[0];
-                for (int64_t j = 1; j < n; j++) {
-                    mixed ^= static_cast<uint64_t>(ctx[j]) * m_ple.multipliers[j];
-                }
-                const int64_t base = (n - 2) * m_ple.per_gram;
-                for (int64_t g = 0; g < m_ple.per_gram; g++) {
-                    const size_t h = static_cast<size_t>(base + g);
-                    idx[i * m_ple.n_heads + h] = static_cast<int32_t>(mixed % m_ple.vocab[h] + m_ple.offsets[h]);
-                }
-            }
+            model->write_input(in.name, scale.data(), scale.size() * sizeof(float));
+            break;
         }
-        model->write_input(m_ple.input, idx.data(), idx.size() * sizeof(int32_t));
-    }
-    if (n_pos > 0) {
-        model->write_input("inp_pos", pos.data(), pos.size() * sizeof(int32_t));
-    }
-    m_graphs.write_attn_scale(*model, rows.positions);
-    const int32_t out_id = static_cast<int32_t>(chunk) - 1;
-    model->write_input("inp_out_ids", &out_id, sizeof(out_id));
-
-    for (const auto& name : model->input_names()) {
-        if (starts_with(name, "inp_kv_idx")) {
-            model->write_input(name, slot.data(), slot.size() * sizeof(int64_t));
-        } else if (is_mask_input(name)) {
+        case InputKind::NgramPleHash: {
+            const auto idx = ngram_ple_rows(in, m_history, rows.first_index, chunk, bucket);
+            model->write_input(in.name, idx.data(), idx.size() * sizeof(int32_t));
+            break;
+        }
+        case InputKind::OutIds: {
+            const int32_t out_id = static_cast<int32_t>(chunk) - 1;
+            model->write_input(in.name, &out_id, sizeof(out_id));
+            break;
+        }
+        case InputKind::KvIdx:
+            model->write_input(in.name, slot.data(), slot.size() * sizeof(int64_t));
+            break;
+        case InputKind::CausalMask: {
             // Row r (sequence index first_index + r) sees every earlier token the attention mask
             // keeps; a padding row sees only its own scratch slot. Under the ring, only the last U
             // positions keep cells -- older positions are evicted and stay -inf in the freshly
@@ -248,9 +205,9 @@ void DecoderRunner::forward(const Rows& rows, const GraphSet::Graph& graph) {
             // A sliding-window mask additionally keeps only the last `window` positions visible
             // (llama.cpp STANDARD: p1-p0 >= n_swa is masked; window 0 means full causal). A row
             // sees the intersection [q-U+1, q] ∩ [q-window+1, q]; the lower bounds below compose by max().
-            const int window = model->mask_window(name);
+            const size_t window = static_cast<size_t>(in.window);
             const size_t chunk_evict = rows.first_index + chunk > U ? rows.first_index + chunk - U : 0;
-            std::vector<uint16_t> mask(model->input_size(name), FP16_NEG_INF);
+            std::vector<uint16_t> mask(in.size, FP16_NEG_INF);
             for (size_t r = 0; r < bucket; r++) {
                 uint16_t* row = mask.data() + r * graph.n_kv;
                 if (r >= chunk) {
@@ -259,25 +216,29 @@ void DecoderRunner::forward(const Rows& rows, const GraphSet::Graph& graph) {
                 }
                 const size_t q = rows.first_index + r;
                 const size_t ring_low = q >= U ? q - U + 1 : 0;
-                const size_t window_low = window > 0 ? q - std::min(q, static_cast<size_t>(window - 1)) : 0;
+                const size_t window_low = window > 0 ? q - std::min(q, window - 1) : 0;
                 const size_t c0 = std::max({ring_low, chunk_evict, window_low});
                 for (size_t c = c0; c <= q; c++) {
                     if (rows.mask[c] != 0) {
-                        row[m_scratch_slots + c % U] = alibi ? to_half(-static_cast<float>(q - c)) : 0;
+                        row[m_scratch_slots + c % U] = in.alibi ? to_half(-static_cast<float>(q - c)) : 0;
                     }
                 }
             }
-            model->write_input(name, mask.data(), mask.size() * sizeof(uint16_t));
-            // GGML_DUMP_MASK=<dir>: write this mask input to <dir>/<name>.bin after each
+            model->write_input(in.name, mask.data(), mask.size() * sizeof(uint16_t));
+            // GGML_DUMP_MASK=<dir>: write this mask input to <dir>/<leaf id>.bin after each
             // forward (the last forward wins), so a test can compare the replay's mask against
             // llama.cpp's own values (the generator's REF_OUT .inputs).
             if (const char* d = std::getenv("GGML_DUMP_MASK")) {
-                std::string p = std::string(d) + "/" + name + ".bin";
+                std::string p = std::string(d) + "/" + in.name + ".bin";
                 if (FILE* f = fopen(p.c_str(), "wb")) {
                     fwrite(mask.data(), sizeof(uint16_t), mask.size(), f);
                     fclose(f);
                 }
             }
+            break;
+        }
+        default:
+            OPENVINO_THROW("[GGML] DecoderRunner: unexpected input kind ", in.kind_name);
         }
     }
     OPENVINO_ASSERT(model->compute(), "[GGML] decoder compute failed at index ", rows.first_index);
@@ -342,8 +303,7 @@ void DecoderRunner::infer(const TensorMap& inputs, const TensorMap& outputs) {
                                 : static_cast<int32_t>(past + i);
     }
 
-    if (!m_ple.input.empty()) {
-        OPENVINO_ASSERT(!m_embeds, "[GGML] n-gram embeddings with embedding inputs are not supported");
+    if (m_ple) {
         if (past == 0) {
             m_history.clear();
         }

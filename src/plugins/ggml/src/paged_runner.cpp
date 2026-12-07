@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <set>
 
 #include "openvino/core/except.hpp"
 
@@ -16,12 +17,24 @@ namespace {
 
 constexpr uint16_t FP16_NEG_INF = 0xFC00;
 
-bool starts_with(const std::string& s, const char* prefix) {
-    return s.rfind(prefix, 0) == 0;
-}
+// The input recipe kinds the paged decoder fills. No recurrent state and no n-gram embeddings:
+// both need per-sequence host state the paged path does not keep.
+const std::set<InputKind> PAGED_INPUTS{InputKind::TokenIds,
+                                       InputKind::Zeros,
+                                       InputKind::Positions,
+                                       InputKind::KvIdx,
+                                       InputKind::OutIds,
+                                       InputKind::CausalMask,
+                                       InputKind::AttnTempScale};
 
-bool is_mask_input(const std::string& name) {
-    return starts_with(name, "self_kq_mask") || starts_with(name, "attn_inp_kq_mask");
+// Rejects a model with recurrent state before any bucket graph is built over it: the paged path
+// keeps no per-sequence state rows, so every sequence would share (and corrupt) one.
+std::shared_ptr<GgmlModel> without_recurrent_state(std::shared_ptr<GgmlModel> model) {
+    OPENVINO_ASSERT(!model->has_recurrent_state(),
+                    "[GGML] GGML_PAGED=YES does not support models with recurrent state yet (",
+                    model->producer().summary(),
+                    "): compile without GGML_PAGED to use the stateful decoder");
+    return model;
 }
 
 template <typename T>
@@ -32,7 +45,7 @@ const T* data_of(const TensorMap& inputs, const char* name) {
 }  // namespace
 
 PagedDecoderRunner::PagedDecoderRunner(std::shared_ptr<GgmlModel> model, const RunnerConfig& config)
-    : m_graphs(std::move(model), config) {
+    : m_graphs(without_recurrent_state(std::move(model)), config, "PagedDecoderRunner", PAGED_INPUTS) {
     m_vocab = m_graphs.main().logits_size();
     for (const auto& g : m_graphs.graphs()) {
         OPENVINO_ASSERT(g.model->output_size() == g.tokens * m_vocab,
@@ -45,14 +58,13 @@ PagedDecoderRunner::PagedDecoderRunner(std::shared_ptr<GgmlModel> model, const R
     m_pool_blocks = m_graphs.max_n_kv() / BLOCK_SIZE - 1;  // block 0 holds the scratch slots
 
     for (const auto& g : m_graphs.graphs()) {
-        std::set<std::string> claimed{"inp_pos", "inp_out_ids", "inp_attn_scale", "rs_s_copy"};
-        for (const auto& name : g.model->input_names()) {
-            if (starts_with(name, "inp_tokens") || starts_with(name, "inp_mixed") ||
-                starts_with(name, "inp_kv_idx") || is_mask_input(name)) {
-                claimed.insert(name);
-            }
+        for (const auto& in : g.plan.inputs()) {
+            OPENVINO_ASSERT(in.kind != InputKind::CausalMask || in.type == "f16",
+                            "[GGML] PagedDecoderRunner fills f16 attention masks; input ",
+                            in.name,
+                            " is ",
+                            in.type);
         }
-        validate_claimed_inputs(*g.model, claimed, "PagedDecoderRunner");
     }
 }
 
@@ -120,48 +132,56 @@ void PagedDecoderRunner::forward(const std::vector<Row>& rows,
                                  float* logits) {
     auto& model = graph.model;
     const size_t bucket = graph.tokens;
-    const bool alibi = model->uses_alibi();
     const size_t n = rows.size();
-    const size_t n_pos = GraphSet::positions_per_token(*model);
-    std::vector<int32_t> tok(bucket, 0), pos(bucket * n_pos, 0);
+    std::vector<int32_t> tok(bucket, 0), row_pos(n);
     std::vector<int64_t> slot(bucket, 0);
     for (size_t i = 0; i < bucket; i++) {
         // Padding rows write to (and only see) a scratch slot below the pool.
         slot[i] = static_cast<int64_t>(i < n ? rows[i].slot : i - n);
         if (i < n) {
             tok[i] = static_cast<int32_t>(rows[i].token);
-            for (size_t j = 0; j < n_pos; j++) {
-                // M-RoPE text token: [pos, pos, pos, 0], as llama.cpp fills it
-                pos[j * bucket + i] = (n_pos == 4 && j == 3) ? 0 : rows[i].position;
+            row_pos[i] = rows[i].position;
+        }
+    }
+    for (const auto& in : graph.plan.inputs()) {
+        switch (in.kind) {
+        case InputKind::TokenIds:
+            model->write_input(in.name, tok.data(), tok.size() * sizeof(int32_t));
+            break;
+        case InputKind::Zeros: {
+            const std::vector<uint8_t> zeros(model->input_nbytes(in.name), 0);
+            model->write_input(in.name, zeros.data(), zeros.size());
+            break;
+        }
+        case InputKind::Positions: {
+            const auto pos = rope_positions(in, row_pos.data(), n, bucket);
+            model->write_input(in.name, pos.data(), pos.size() * sizeof(int32_t));
+            break;
+        }
+        case InputKind::AttnTempScale: {
+            std::vector<float> scale(in.size, 1.0f);  // padding rows get 1
+            for (size_t i = 0; i < n && i < scale.size(); i++) {
+                scale[i] = attn_temp_scale(in, row_pos[i]);
             }
+            model->write_input(in.name, scale.data(), scale.size() * sizeof(float));
+            break;
         }
-    }
-    for (const auto& name : model->input_names()) {
-        if (starts_with(name, "inp_tokens")) {  // every token-id input carries the same ids
-            model->write_input(name, tok.data(), tok.size() * sizeof(int32_t));
+        case InputKind::OutIds: {
+            std::vector<int32_t> out_ids(in.size);
+            for (size_t i = 0; i < out_ids.size(); i++) {
+                out_ids[i] = static_cast<int32_t>(i);
+            }
+            model->write_input(in.name, out_ids.data(), out_ids.size() * sizeof(int32_t));
+            break;
         }
-    }
-    if (n_pos > 0) {
-        model->write_input("inp_pos", pos.data(), pos.size() * sizeof(int32_t));
-    }
-    {
-        std::vector<int32_t> row_positions;
-        for (const auto& r : rows) row_positions.push_back(r.position);
-        m_graphs.write_attn_scale(*model, row_positions);
-    }
-    std::vector<int32_t> out_ids(model->input_size("inp_out_ids"));
-    for (size_t i = 0; i < out_ids.size(); i++) {
-        out_ids[i] = static_cast<int32_t>(i);
-    }
-    model->write_input("inp_out_ids", out_ids.data(), out_ids.size() * sizeof(int32_t));
-    for (const auto& name : model->input_names()) {
-        if (starts_with(name, "inp_kv_idx")) {
-            model->write_input(name, slot.data(), slot.size() * sizeof(int64_t));
-        } else if (is_mask_input(name)) {
+        case InputKind::KvIdx:
+            model->write_input(in.name, slot.data(), slot.size() * sizeof(int64_t));
+            break;
+        case InputKind::CausalMask: {
             // A sliding-window mask keeps only the last `window` sequence positions visible
             // (llama.cpp STANDARD: p1-p0 >= n_swa is masked); window 0 means full causal.
-            const int window = model->mask_window(name);
-            std::vector<uint16_t> mask(model->input_size(name), FP16_NEG_INF);
+            const size_t window = static_cast<size_t>(in.window);
+            std::vector<uint16_t> mask(in.size, FP16_NEG_INF);
             for (size_t r = 0; r < bucket; r++) {
                 uint16_t* row = mask.data() + r * graph.n_kv;
                 if (r >= n) {
@@ -169,13 +189,17 @@ void PagedDecoderRunner::forward(const std::vector<Row>& rows,
                     continue;
                 }
                 const size_t q = rows[r].seq_index;
-                const size_t first = window > 0 ? q - std::min(q, static_cast<size_t>(window - 1)) : 0;
+                const size_t first = window > 0 ? q - std::min(q, window - 1) : 0;
                 const auto& table = tables[rows[r].seq];
                 for (size_t p = first; p <= q; p++) {
-                    row[slot_of(table, p)] = alibi ? to_half(-static_cast<float>(rows[r].seq_index - p)) : 0;
+                    row[slot_of(table, p)] = in.alibi ? to_half(-static_cast<float>(rows[r].seq_index - p)) : 0;
                 }
             }
-            model->write_input(name, mask.data(), mask.size() * sizeof(uint16_t));
+            model->write_input(in.name, mask.data(), mask.size() * sizeof(uint16_t));
+            break;
+        }
+        default:
+            OPENVINO_THROW("[GGML] PagedDecoderRunner: unexpected input kind ", in.kind_name);
         }
     }
     OPENVINO_ASSERT(model->compute(), "[GGML] paged decoder compute failed");

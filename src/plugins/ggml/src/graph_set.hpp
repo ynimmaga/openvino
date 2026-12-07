@@ -8,8 +8,11 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <set>
+#include <string>
 #include <vector>
 
+#include "input_recipes.hpp"
 #include "openvino/ggml_cgraph_loader/ggml_model.hpp"
 #include "runner.hpp"
 
@@ -43,14 +46,14 @@ public:
         size_t tokens = 0;  // rows per forward pass
         size_t n_kv = 0;    // KV slots the graph attends over
         std::shared_ptr<GgmlModel> model;
+        InputPlan plan;  // the graph's input recipes, bound for `runner`
     };
 
-    GraphSet(std::shared_ptr<GgmlModel> main, const RunnerConfig& config);
-
-    /// Rows (tokens) per forward pass of a decoder graph.
-    static size_t rows_of(const GgmlModel& model);
-    /// RoPE positions per token: 1, 4 with M-RoPE (stored section-major), 0 without RoPE (ALiBi).
-    static size_t positions_per_token(const GgmlModel& model);
+    /// `runner` and `allowed`: who fills the graphs' inputs and which recipe kinds it can fill.
+    GraphSet(std::shared_ptr<GgmlModel> main,
+             const RunnerConfig& config,
+             const std::string& runner,
+             const std::set<InputKind>& allowed);
 
     const GgmlModel& main() const {
         return *m_graphs.front().model;
@@ -60,10 +63,6 @@ public:
     }
     size_t max_tokens() const;
 
-    /// Fills the graph's "inp_attn_scale" input, if it has one: llama.cpp's position-dependent attention
-    /// temperature, log(floor((pos + offset) / floor_scale) + 1) * scale + 1 (Mistral-3, Llama-4, DeepSeek-2).
-    /// `positions` are the rows' RoPE positions; padding rows get 1.
-    void write_attn_scale(GgmlModel& model, const std::vector<int32_t>& positions) const;
     size_t max_n_kv() const {
         return m_graphs.front().n_kv;
     }
@@ -81,8 +80,6 @@ public:
 
 private:
     std::vector<Graph> m_graphs;  // [0] is the main artifact
-    float m_temp_scale = 0.0f, m_temp_offset = 0.0f;
-    int32_t m_temp_floor = 0;
 };
 
 }  // namespace ggml_plugin
