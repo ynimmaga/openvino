@@ -805,10 +805,13 @@ struct Loader {
     // recipe; what each kind means is up to the runners. Each input is published under its leaf id,
     // which, unlike its ggml name, is unique (the full and sliding-window masks share one name).
     void apply_input_recipes(const json& doc, const std::string& cgraph_json) {
-        OPENVINO_ASSERT(doc.contains("input_recipes") && doc["input_recipes"].is_object(),
-                        "[GGML] cgraph artifact '", cgraph_json,
-                        "' has no 'input_recipes' object: re-dump it with the current ggml-cgraph-generator (producer: ",
-                        im.producer.summary(), ")");
+        OPENVINO_ASSERT(
+            doc.contains("input_recipes") && doc["input_recipes"].is_object(),
+            "[GGML] cgraph artifact '",
+            cgraph_json,
+            "' has no 'input_recipes' object: re-dump it with the current ggml-cgraph-generator (producer: ",
+            im.producer.summary(),
+            ")");
         const auto& recipes = doc["input_recipes"];
         std::map<std::string, const GgmlModel::Impl::GraphInputRecord*> inputs;
         for (const auto& rec : im.graph_inputs) {
@@ -816,13 +819,19 @@ struct Loader {
         }
         for (const auto& [id, r] : recipes.items()) {
             const auto in = inputs.find(id);
-            OPENVINO_ASSERT(in != inputs.end(), "[GGML] input_recipes names '", id,
+            OPENVINO_ASSERT(in != inputs.end(),
+                            "[GGML] input_recipes names '",
+                            id,
                             "', which is not a per-step input leaf of the artifact");
-            OPENVINO_ASSERT(r.is_object() && r.contains("kind") && r["kind"].is_string() &&
-                                !r["kind"].get<std::string>().empty(),
-                            "[GGML] input recipe for '", id, "' has no non-empty string 'kind'");
+            OPENVINO_ASSERT(
+                r.is_object() && r.contains("kind") && r["kind"].is_string() && !r["kind"].get<std::string>().empty(),
+                "[GGML] input recipe for '",
+                id,
+                "' has no non-empty string 'kind'");
             OPENVINO_ASSERT(!r.contains("params") || r["params"].is_object(),
-                            "[GGML] input recipe for '", id, "': 'params' must be an object");
+                            "[GGML] input recipe for '",
+                            id,
+                            "': 'params' must be an object");
             InputRecipe ir;
             ir.leaf_id = id;
             ir.leaf_name = in->second->name;
@@ -841,9 +850,14 @@ struct Loader {
                 missing += (missing.empty() ? "" : ", ") + rec.id + " (name '" + rec.name + "')";
             }
         }
-        OPENVINO_ASSERT(missing.empty(), "[GGML] cgraph artifact '", cgraph_json,
-                        "' has graph inputs without an input recipe: ", missing,
-                        " (producer: ", im.producer.summary(), ")");
+        OPENVINO_ASSERT(missing.empty(),
+                        "[GGML] cgraph artifact '",
+                        cgraph_json,
+                        "' has graph inputs without an input recipe: ",
+                        missing,
+                        " (producer: ",
+                        im.producer.summary(),
+                        ")");
     }
 };
 

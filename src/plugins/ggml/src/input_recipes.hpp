@@ -62,8 +62,8 @@ struct BoundInput {
     int64_t temp_floor = 0;
     int64_t ngram = 0, per_gram = 0, n_heads = 0, eos = 0;  // NgramPleHash
     std::vector<uint64_t> multipliers, offsets, vocab;
-    int64_t n_buckets = 0, max_distance = 0;  // T5RelPosBucket
-    int64_t hidden = 0;                       // Embeddings
+    int64_t n_buckets = 0, max_distance = 0;          // T5RelPosBucket
+    int64_t hidden = 0;                               // Embeddings
     int64_t channels = 0, context = 0, head_dim = 0;  // DitLatent, DitContext, DitPe
 };
 

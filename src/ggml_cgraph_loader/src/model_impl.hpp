@@ -65,7 +65,7 @@ struct GgmlModel::Impl {
     ggml_gallocr_t alloc = nullptr;
     ggml_cgraph* gf = nullptr;
     std::map<std::string, ggml_tensor*> wmap;  // gguf tensor name -> uploaded weight
-    size_t n_kv = 0;      // baked into the graph shapes; 0 when unknown
+    size_t n_kv = 0;                           // baked into the graph shapes; 0 when unknown
     size_t n_tokens = 0;  // rows per forward pass of a decoder / encoder graph; 0 when not recorded
     ProducerInfo producer;
     struct GraphInputRecord {

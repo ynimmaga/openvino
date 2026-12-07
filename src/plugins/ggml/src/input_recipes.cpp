@@ -326,8 +326,9 @@ int32_t t5_rel_pos_bucket(const BoundInput& in, int32_t x, int32_t y) {
     int32_t rel = x - y;
     const int32_t bucket = (rel > 0) * n_buckets;
     rel = std::abs(rel);
-    int32_t large = static_cast<int32_t>(std::floor(max_exact + std::log(1.0 * rel / max_exact) * (n_buckets - max_exact) /
-                                                                      std::log(1.0 * in.max_distance / max_exact)));
+    int32_t large =
+        static_cast<int32_t>(std::floor(max_exact + std::log(1.0 * rel / max_exact) * (n_buckets - max_exact) /
+                                                        std::log(1.0 * in.max_distance / max_exact)));
     large = std::min<int32_t>(large, n_buckets - 1);
     return bucket + (rel < max_exact ? rel : large);
 }
