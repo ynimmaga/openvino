@@ -110,18 +110,22 @@ RunnerResult make_runner(const std::filesystem::path& artifact, const RunnerConf
     OPENVINO_ASSERT(!config.weights.empty(), "[GGML] GGML_WEIGHTS (the .gguf with the model weights) is required");
     auto model = base ? GgmlModel::from_cgraph(artifact.string(), base, GgmlModel::CacheMode::Fresh)
                       : GgmlModel::from_cgraph(artifact.string(), config.weights.string(), config.backend, config.n_threads);
-    const auto names = model->input_names();
-    const auto has = [&](const char* name) {
-        return std::find(names.begin(), names.end(), name) != names.end();
+    // The runner is chosen by the kinds of the artifact's input recipes.
+    std::set<std::string> kinds;
+    for (const auto& r : model->input_recipes()) {
+        kinds.insert(r.kind);
+    }
+    const auto has = [&](const char* kind) {
+        return kinds.count(kind) > 0;
     };
-    // stable-diffusion.cpp's Qwen-Image 2.1 transformer, with its inputs named by the capture hook
-    if (has("dit_latent") && has("dit_context") && has("dit_pe")) {
+    // stable-diffusion.cpp's Qwen-Image 2.1 transformer
+    if (has("dit_latent")) {
         auto runner = std::make_shared<DitRunner>(model, config);
         return {std::move(runner), std::move(model)};
     }
-    // A causal decoder writes a KV cache (inp_kv_idx); positions may be absent (ALiBi).
-    // Recurrent (Mamba / RWKV) layers keep per-sequence state selected by rs_s_copy instead.
-    const bool decoder = (has("inp_kv_idx") || has("rs_s_copy")) && !has("KQ_mask");
+    // A causal decoder writes a KV cache (kv_idx); recurrent (Mamba / RWKV) layers keep per-sequence
+    // state instead. Whisper's decoder also writes a KV cache but reads learned positions.
+    const bool decoder = (has("kv_idx") || has("recurrent_state_copy")) && !has("learned_positions");
     if (decoder && config.paged) {
         auto runner = std::make_shared<PagedDecoderRunner>(model, config);
         return {std::move(runner), std::move(model)};
@@ -130,11 +134,11 @@ RunnerResult make_runner(const std::filesystem::path& artifact, const RunnerConf
         auto runner = std::make_shared<DecoderRunner>(model, config);
         return {std::move(runner), std::move(model)};
     }
-    if (has("mel")) {
+    if (has("audio_features")) {
         auto runner = std::make_shared<WhisperEncoderRunner>(model);
         return {std::move(runner), std::move(model)};
     }
-    if (has("KQ_mask") && has("position")) {
+    if (has("learned_positions") && has("kv_idx")) {
         OPENVINO_ASSERT(!config.cross.empty(),
                         "[GGML] the whisper decoder needs GGML_CROSS (whisper.cross.json from dump_whisper SPLIT_CROSS=1)");
         // The cross graph weighs the same GGUF as the decoder: share its upload (the decoder
@@ -144,55 +148,20 @@ RunnerResult make_runner(const std::filesystem::path& artifact, const RunnerConf
         auto runner = std::make_shared<WhisperDecoderRunner>(model, std::move(cross));
         return {std::move(runner), std::move(model)};
     }
-    if (has("inp_raw")) {
+    if (has("image")) {
         auto runner = std::make_shared<VisionRunner>(model);
         return {std::move(runner), std::move(model)};
     }
     // A bidirectional encoder: token ids, positions and a full (non-causal) mask, no KV cache.
-    if (has("inp_tokens") && has("self_kq_mask") && has("out_ids")) {
+    if (has("token_ids") && has("bidir_mask")) {
         auto runner = std::make_shared<EncoderRunner>(model, config);
         return {std::move(runner), std::move(model)};
     }
-    if (has("inp_tokens") && model->node_count() <= 2) {
+    if (kinds == std::set<std::string>{"token_ids"} && model->node_count() <= 2) {
         auto runner = std::make_shared<TokenEmbeddingsRunner>(model);
         return {std::move(runner), std::move(model)};
     }
     OPENVINO_THROW("[GGML] unrecognized artifact ", artifact, ": no runner handles its inputs");
-}
-
-void validate_claimed_inputs(const ov::ggml_cgraph_loader::GgmlModel& model,
-                             const std::set<std::string>& claimed,
-                             const std::string& runner_name) {
-    const auto unbound = model.find_unbound_inputs(claimed);
-    if (unbound.empty()) {
-        return;
-    }
-    std::string detail;
-    for (const auto& u : unbound) {
-        if (!detail.empty()) {
-            detail += "; ";
-        }
-        detail += u.id + " (name='" + u.name + "', ne=[" + std::to_string(u.ne[0]) + "," +
-                  std::to_string(u.ne[1]) + "," + std::to_string(u.ne[2]) + "," +
-                  std::to_string(u.ne[3]) + "]";
-        if (!u.aliases.empty()) {
-            detail += ", aliases=";
-            for (size_t i = 0; i < u.aliases.size(); i++) {
-                if (i > 0) detail += "/";
-                detail += u.aliases[i];
-            }
-        }
-        detail += ")";
-    }
-    OPENVINO_THROW("[GGML] ",
-                   runner_name,
-                   " cannot bind ",
-                   unbound.size(),
-                   " graph input(s): ",
-                   detail,
-                   " [producer: ",
-                   model.producer().summary(),
-                   "]. The artifact may contain a new upstream input that this plugin does not handle yet.");
 }
 
 }  // namespace ggml_plugin

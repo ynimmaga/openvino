@@ -15,12 +15,14 @@ namespace ggml_plugin {
 // -------------------------------------------------------------------------------------------- vision
 
 VisionRunner::VisionRunner(std::shared_ptr<GgmlModel> model) : m_model(std::move(model)) {
-    // inp_raw is [px, px, 3] in ggml order, i.e. one CHW tile.
-    m_px = static_cast<size_t>(std::lround(std::sqrt(m_model->input_size("inp_raw") / 3.0)));
-    OPENVINO_ASSERT(m_px * m_px * 3 == m_model->input_size("inp_raw"), "[GGML] vision input is not a square RGB tile");
+    const InputPlan plan(*m_model, "VisionRunner", {InputKind::Image});
+    const BoundInput& image = plan.require(InputKind::Image);
+    m_image = image.name;
+    // The image is [px, px, 3] in ggml order, i.e. one CHW tile.
+    m_px = static_cast<size_t>(std::lround(std::sqrt(image.size / 3.0)));
+    OPENVINO_ASSERT(m_px * m_px * 3 == image.size, "[GGML] vision input is not a square RGB tile");
     m_hidden = m_model->logits_size();
     m_n_tokens = m_model->output_size() / m_hidden;
-    validate_claimed_inputs(*m_model, {"inp_raw"}, "VisionRunner");
 }
 
 std::vector<PortDesc> VisionRunner::inputs() const {
@@ -49,7 +51,7 @@ void VisionRunner::infer(const TensorMap& inputs, const TensorMap& outputs) {
     auto& features = outputs.at("image_features");
     features->set_shape({n_tiles, m_n_tokens, m_hidden});
     for (size_t i = 0; i < n_tiles; i++) {
-        m_model->write_input("inp_raw", static_cast<const float*>(pixels->data()) + i * tile, tile * sizeof(float));
+        m_model->write_input(m_image, static_cast<const float*>(pixels->data()) + i * tile, tile * sizeof(float));
         OPENVINO_ASSERT(m_model->compute(), "[GGML] vision compute failed on tile ", i);
         m_model->read_output(static_cast<float*>(features->data()) + i * m_n_tokens * m_hidden);
     }
@@ -66,13 +68,15 @@ void VisionRunner::warmup() {
 // ---------------------------------------------------------------------------------- token embeddings
 
 TokenEmbeddingsRunner::TokenEmbeddingsRunner(std::shared_ptr<GgmlModel> model) : m_model(std::move(model)) {
-    OPENVINO_ASSERT(m_model->input_size("inp_tokens") == 1, "[GGML] token embedding artifact must take one token");
+    const InputPlan plan(*m_model, "TokenEmbeddingsRunner", {InputKind::TokenIds});
+    const BoundInput& tokens = plan.require(InputKind::TokenIds);
+    m_tokens = tokens.name;
+    OPENVINO_ASSERT(tokens.size == 1, "[GGML] token embedding artifact must take one token");
     m_hidden = m_model->output_size();
     std::vector<std::string> vocab;
     if (m_model->gguf_meta_str_array("tokenizer.ggml.tokens", vocab)) {
         m_rows = vocab.size();
     }
-    validate_claimed_inputs(*m_model, {"inp_tokens"}, "TokenEmbeddingsRunner");
 }
 
 std::vector<PortDesc> TokenEmbeddingsRunner::inputs() const {
@@ -99,7 +103,7 @@ void TokenEmbeddingsRunner::infer(const TensorMap& inputs, const TensorMap& outp
             continue;
         }
         const int32_t token = static_cast<int32_t>(tokens[i]);
-        m_model->write_input("inp_tokens", &token, sizeof(token));
+        m_model->write_input(m_tokens, &token, sizeof(token));
         OPENVINO_ASSERT(m_model->compute(), "[GGML] token embedding compute failed");
         m_model->read_output(out + i * m_hidden);
     }

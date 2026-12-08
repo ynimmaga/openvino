@@ -13,10 +13,10 @@
 //    names (the mul_mat producing Qcur-0 and the rope consuming it are both "Qcur-0"), so the
 //    dumper interns pointers to unique ids and we resolve inputs through those.
 //
-// 2. Inputs are identified by ROLE, not name. llama.cpp leaves most graph inputs ggml-autonamed
-//    ("leaf_5"), so their identity is recovered from which op consumes them -- ROPE[src1] is
-//    positions, SET_ROWS[src1] is a cache row index, and so on. The canonical names are then
-//    published through externals() so callers bind inputs by role, not by leaf name.
+// 2. Inputs are described by the artifact, not guessed. llama.cpp leaves most graph inputs
+//    ggml-autonamed ("leaf_5"); the dumper classifies each one, checks the classification against
+//    the values llama.cpp filled in, and records an "input_recipes" entry (kind + parameters) per
+//    input leaf. They are published under their leaf ids through input_recipes() / externals().
 //
 // SHAPE-STATIC: the artifact records n_tokens and n_kv because they are baked into every node's
 // dimensions. A mismatch is rejected rather than silently producing nonsense.
@@ -459,7 +459,6 @@ struct Loader {
             // Explicit (non-flash) attention passes a mask and a scale; a bare softmax has
             // neither. Encoders take this path because their attention is bidirectional.
             if (n["inputs"].size() > 1) {
-                if (f_param(n, 1) > 0.0f) im.alibi = true;
                 return ggml_soft_max_ext(c, in(n, 0), in(n, 1), f_param(n, 0),
                                          f_param(n, 1));
             }
@@ -529,7 +528,6 @@ struct Loader {
         }
         if (op == "GGML_OP_FLASH_ATTN_EXT") {
             // floats [0..2] = scale, max_bias, logit_softcap.
-            if (f_param(n, 1) > 0.0f) im.alibi = true;
             ggml_tensor* r = ggml_flash_attn_ext(c, in(n, 0), in(n, 1), in(n, 2),
                                                  n["inputs"].size() > 3 ? in(n, 3) : nullptr,
                                                  f_param(n, 0), f_param(n, 1),
@@ -789,165 +787,77 @@ struct Loader {
         }
     }
 
-    // llama.cpp leaves most inputs ggml-autonamed, so recover their identity from the op that
-    // consumes them and publish canonical names. Verified against the artifact: ROPE[src1] x32 =
-    // positions, SET_ROWS[src1] = cache row index, FLASH_ATTN_EXT[src3] = mask, GET_ROWS[src1] =
-    // tokens / out_ids.
-    void assign_roles(const json& doc) {
-        std::map<std::string, std::string> role;  // leaf id -> canonical name
-        int n_setrows = 0, n_getrows = 0, n_masks = 0;
-        // Newer llama.cpp names the token input itself; then it, not the first GET_ROWS, is the token input.
-        std::string named_tokens_id;
-        std::map<std::string, std::string> leaf_name;
-        std::map<std::string, std::string> view_root;  // node id -> underlying leaf id (through VIEWs)
-        for (const auto& l : doc["leaves"]) {
-            const std::string lid = l["id"].get<std::string>();
-            leaf_name[lid] = l["name"].get<std::string>();
-            view_root[lid] = lid;
-            if (l["name"] == "inp_tokens" && l["is_input"].get<bool>()) {
-                named_tokens_id = lid;
-            }
-        }
-        for (const auto& n : doc["nodes"]) {
-            const std::string op = n["op"];
-            if (op == "GGML_OP_VIEW" || op == "GGML_OP_RESHAPE") {
-                const std::string src = n.contains("view_src") && !n["view_src"].get<std::string>().empty()
-                                            ? n["view_src"].get<std::string>()
-                                            : (!n["inputs"].empty() ? n["inputs"][0].get<std::string>() : "");
-                auto it = view_root.find(src);
-                if (it != view_root.end()) {
-                    view_root[n["id"].get<std::string>()] = it->second;
-                }
-            }
-        }
-        // Qwen3.8-Flash-Next's per-layer embedding rows come from an n-gram hash the host computes (an
-        // unnamed index input, not a copy of the token ids).
-        std::string arch;
-        {
-            const char* key = "general.architecture";
-            const int64_t k = im.gg ? gguf_find_key(im.gg, key) : -1;
-            if (k >= 0 && gguf_get_kv_type(im.gg, k) == GGUF_TYPE_STRING) {
-                arch = gguf_get_val_str(im.gg, k);
-            }
-        }
-        const bool ngram_ple = im.gg && !arch.empty() && gguf_find_key(im.gg, (arch + ".ple.ngram_size").c_str()) >= 0;
-        for (const auto& n : doc["nodes"]) {
-            const std::string op = n["op"];
-            const auto& ins = n["inputs"];
-            auto tag = [&](size_t i, const std::string& canonical) {
-                if (ins.size() <= i) {
-                    return;
-                }
-                const std::string id = ins[i];
-                if (by_id.count(id) && !role.count(id)) {
-                    role[id] = canonical;
-                }
-            };
-            if (op == "GGML_OP_ROPE") {
-                tag(1, "inp_pos");
-            } else if (op == "GGML_OP_SET_ROWS") {
-                // One index leaf per cache (K and V, and again for a sliding-window cache): number
-                // them all so each gets its own name; the caller writes every "inp_kv_idx*".
-                // llama.cpp's mixed token/embedding path uses SET_ROWS too; its slots index the batch.
-                const std::string id = ins[1];
-                if (by_id.count(id) && !role.count(id) && leaf_name[id].rfind("inp_mixed", 0) != 0) {
-                    role[id] = n_setrows == 0 ? "inp_kv_idx" : "inp_kv_idx_" + std::to_string(n_setrows);
-                    n_setrows++;
-                }
-            } else if (op == "GGML_OP_FLASH_ATTN_EXT") {
-                // Likewise one mask per cache (full and sliding-window attention).
-                if (ins.size() > 3) {
-                    const std::string id = ins[3];
-                    if (by_id.count(id) && !role.count(id)) {
-                        role[id] = n_masks == 0 ? "self_kq_mask" : "self_kq_mask_" + std::to_string(n_masks);
-                        n_masks++;
-                    }
-                }
-            } else if (op == "GGML_OP_GET_ROWS") {
-                // Recurrent-state row selection: GET_ROWS over a cache_r_*/cache_s_* leaf (possibly
-                // reshaped/viewed) takes the sequence-state copy index (named "rs_s_copy" in newer
-                // llama.cpp, auto-named "leaf_*" in older releases).
-                const auto src0_it = view_root.find(ins[0].get<std::string>());
-                const auto src1_it = view_root.find(ins[1].get<std::string>());
-                if (src0_it != view_root.end() && src1_it != view_root.end()) {
-                    const std::string& s0_name = leaf_name[src0_it->second];
-                    const std::string& idx_id = src1_it->second;
-                    if ((s0_name.rfind("cache_r_", 0) == 0 || s0_name.rfind("cache_s_", 0) == 0) &&
-                        by_id.count(idx_id) && !role.count(idx_id)) {
-                        role[idx_id] = "rs_s_copy";
-                        continue;
-                    }
-                }
-                // The first GET_ROWS over a weight (the token embedding) takes the tokens; one
-                // over activations selects which rows to emit logits for. Other lookups into
-                // weights (e.g. whisper's learned positional embedding) get no canonical name and
-                // stay reachable under their own leaf name.
-                const std::string id = ins[1];
-                const bool from_weight = doc["weights"].contains(ins[0].get<std::string>());
-                if (by_id.count(id) && !role.count(id)) {
-                    if (!from_weight) {
-                        role[id] = "inp_out_ids";
-                    } else if (!named_tokens_id.empty() && id == named_tokens_id) {
-                        role[id] = "inp_tokens";
-                    } else if (ngram_ple && leaf_name[id].rfind("leaf_", 0) == 0) {
-                        // left under its own leaf name; the runner computes it
-                    } else if (named_tokens_id.empty() && n_getrows++ == 0) {
-                        role[id] = "inp_tokens";
-                    } else if (!named_tokens_id.empty() && leaf_name[id].rfind("inp_", 0) == 0) {
-                        // some other named input (e.g. llama.cpp's mixed token/embedding path)
-                    } else {
-                        n_getrows += !named_tokens_id.empty();
-                        // a further embedding table with its own copy of the token ids (Gemma-3n's
-                        // per-layer embeddings): inp_tokens_1, inp_tokens_2, ...
-                        role[id] = "inp_tokens_" + std::to_string(n_getrows - 1);
-                    }
-                }
-            }
-        }
+    // KV caches and recurrent state are published under their own names ("cache_k_l0", ...): a graph
+    // built over a base model binds to the base's by name, and finalize() zeroes them.
+    void publish_caches(const json& doc) {
         for (const auto& l : doc["leaves"]) {
             const std::string id = l["id"];
-            if (!by_id.count(id)) {
-                continue;
-            }
             const std::string name = l["name"];
-            if (l["is_input"].get<bool>()) {
-                auto r = role.find(id);
-                if (r != role.end()) {
-                    im.out.externals[r->second] = by_id[id];  // canonical alias
-                }
-            } else if (l["has_buffer"].get<bool>() && name.rfind("cache_", 0) == 0) {
-                im.out.externals[name] = by_id[id];  // finalize() zeroes these
+            if (by_id.count(id) && !l["is_input"].get<bool>() && l["has_buffer"].get<bool>() &&
+                name.rfind("cache_", 0) == 0) {
+                im.out.externals[name] = by_id[id];
             }
         }
     }
 
-    // "mask_roles" marks which attention-mask input is the sliding-window one and how wide its
-    // window is. The artifact records it by leaf id; map it onto EVERY alias the loader exposed
-    // for that tensor (the ggml name and the canonical self_kq_mask* alias can both name the
-    // same leaf), so the runners window it no matter which name they write it by -- the last
-    // write to the tensor wins, and a full-causal write through one alias would defeat the
-    // window written through another.
-    void apply_mask_roles(const json& doc) {
-        if (!doc.contains("mask_roles")) {
-            return;
+    // "input_recipes" says, per per-step input leaf (keyed by leaf id), how the runtime fills it: a
+    // kind and that kind's parameters. The loader checks the structure and that every input has a
+    // recipe; what each kind means is up to the runners. Each input is published under its leaf id,
+    // which, unlike its ggml name, is unique (the full and sliding-window masks share one name).
+    void apply_input_recipes(const json& doc, const std::string& cgraph_json) {
+        OPENVINO_ASSERT(
+            doc.contains("input_recipes") && doc["input_recipes"].is_object(),
+            "[GGML] cgraph artifact '",
+            cgraph_json,
+            "' has no 'input_recipes' object: re-dump it with the current ggml-cgraph-generator (producer: ",
+            im.producer.summary(),
+            ")");
+        const auto& recipes = doc["input_recipes"];
+        std::map<std::string, const GgmlModel::Impl::GraphInputRecord*> inputs;
+        for (const auto& rec : im.graph_inputs) {
+            inputs[rec.id] = &rec;
         }
-        for (const auto& [id, role] : doc["mask_roles"].items()) {
-            OPENVINO_ASSERT(role.value("role", "") == "kq_mask_swa",
-                            "[GGML] unknown mask role '", role.value("role", ""), "' for ", id);
-            const int window = role.value("window", 0);
-            OPENVINO_ASSERT(window > 0 && static_cast<size_t>(window) < im.n_kv,
-                            "[GGML] mask '", id, "' declares window ", window, " but n_kv is ", im.n_kv);
-            const auto t = by_id.find(id);
-            OPENVINO_ASSERT(t != by_id.end(), "[GGML] mask_roles references unknown leaf: ", id);
-            size_t n_aliases = 0;
-            for (const auto& [name, tensor] : im.out.externals) {
-                if (tensor == t->second) {
-                    im.swa_window[name] = window;
-                    n_aliases++;
-                }
+        for (const auto& [id, r] : recipes.items()) {
+            const auto in = inputs.find(id);
+            OPENVINO_ASSERT(in != inputs.end(),
+                            "[GGML] input_recipes names '",
+                            id,
+                            "', which is not a per-step input leaf of the artifact");
+            OPENVINO_ASSERT(
+                r.is_object() && r.contains("kind") && r["kind"].is_string() && !r["kind"].get<std::string>().empty(),
+                "[GGML] input recipe for '",
+                id,
+                "' has no non-empty string 'kind'");
+            OPENVINO_ASSERT(!r.contains("params") || r["params"].is_object(),
+                            "[GGML] input recipe for '",
+                            id,
+                            "': 'params' must be an object");
+            InputRecipe ir;
+            ir.leaf_id = id;
+            ir.leaf_name = in->second->name;
+            ir.kind = r["kind"].get<std::string>();
+            ir.params_json = r.contains("params") ? r["params"].dump() : "{}";
+            ir.type = ggml_type_name(in->second->tensor->type);
+            for (int d = 0; d < 4; d++) {
+                ir.ne[d] = in->second->ne[d];
             }
-            OPENVINO_ASSERT(n_aliases > 0, "[GGML] mask_roles leaf ", id, " has no input alias");
+            im.input_recipes.push_back(std::move(ir));
+            im.out.externals[id] = in->second->tensor;
         }
+        std::string missing;
+        for (const auto& rec : im.graph_inputs) {
+            if (!recipes.contains(rec.id)) {
+                missing += (missing.empty() ? "" : ", ") + rec.id + " (name '" + rec.name + "')";
+            }
+        }
+        OPENVINO_ASSERT(missing.empty(),
+                        "[GGML] cgraph artifact '",
+                        cgraph_json,
+                        "' has graph inputs without an input recipe: ",
+                        missing,
+                        " (producer: ",
+                        im.producer.summary(),
+                        ")");
     }
 };
 
@@ -1039,14 +949,29 @@ void build(GgmlModel::Impl& im, const json& doc, const std::string& cgraph_json)
         }
     }
     im.init_contexts();
-    im.n_kv = doc.value("n_kv", 0);
+    // Optional (0 when absent); a negative value would wrap to a huge size_t.
+    auto count = [&](const char* key) -> size_t {
+        const auto it = doc.find(key);
+        if (it == doc.end())
+            return 0;
+        OPENVINO_ASSERT(it->is_number_integer() && it->get<int64_t>() >= 0,
+                        "[GGML] artifact '",
+                        cgraph_json,
+                        "': '",
+                        key,
+                        "' must be an integer >= 0, got ",
+                        it->dump());
+        return static_cast<size_t>(it->get<int64_t>());
+    };
+    im.n_kv = count("n_kv");
+    im.n_tokens = count("n_tokens");
 
     Loader loader{im, {}};
     loader.build_leaves(doc);
     loader.build_nodes(doc);
     im.throw_if_unsupported();
-    loader.assign_roles(doc);
-    loader.apply_mask_roles(doc);
+    loader.publish_caches(doc);
+    loader.apply_input_recipes(doc, cgraph_json);
     im.finalize();
 }
 

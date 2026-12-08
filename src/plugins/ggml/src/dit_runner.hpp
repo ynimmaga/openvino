@@ -31,7 +31,9 @@ private:
         size_t text = 0;    // prompt tokens
         size_t width = 0;   // latent grid
         size_t height = 0;
+        size_t channels = 0, context = 0, head_dim = 0;  // from the inputs' recipes
         std::shared_ptr<GgmlModel> model;
+        InputPlan plan;
     };
     static Graph describe(std::shared_ptr<GgmlModel> model);
 

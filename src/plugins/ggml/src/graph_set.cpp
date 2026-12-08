@@ -13,24 +13,21 @@
 namespace ov {
 namespace ggml_plugin {
 
-size_t GraphSet::rows_of(const GgmlModel& model) {
-    const size_t tokens = model.input_size("inp_tokens");
-    return tokens ? tokens : model.input_size("inp_pos");
-}
-
-size_t GraphSet::positions_per_token(const GgmlModel& model) {
-    const size_t rows = rows_of(model), pos = model.input_size("inp_pos");
-    return rows && pos ? pos / rows : 0;
-}
-
-GraphSet::GraphSet(std::shared_ptr<GgmlModel> main, const RunnerConfig& config) {
-    const size_t main_tokens = rows_of(*main);
+GraphSet::GraphSet(std::shared_ptr<GgmlModel> main,
+                   const RunnerConfig& config,
+                   const std::string& runner,
+                   const std::set<InputKind>& allowed) {
+    const size_t main_tokens = main->token_count();
     const size_t main_n_kv = main->context_size();
+    OPENVINO_ASSERT(main_tokens > 0, "[GGML] decoder artifact reports no token count");
     OPENVINO_ASSERT(main_n_kv > 0, "[GGML] decoder artifact reports no context size");
-    m_graphs.push_back({main_tokens, main_n_kv, std::move(main)});
+    InputPlan main_plan(*main, runner, allowed);
+    m_graphs.push_back({main_tokens, main_n_kv, std::move(main), std::move(main_plan)});
     for (const auto& path : config.buckets) {
         auto model = GgmlModel::from_cgraph(path.string(), m_graphs.front().model);
-        Graph g{rows_of(*model), model->context_size(), model};
+        Graph g{model->token_count(), model->context_size(), model, InputPlan(*model, runner, allowed)};
+        OPENVINO_ASSERT(g.tokens > 0, "[GGML] ", path, " reports no token count");
+        OPENVINO_ASSERT(g.n_kv > 0, "[GGML] ", path, " reports no context size");
         OPENVINO_ASSERT(g.n_kv <= main_n_kv,
                         "[GGML] ",
                         path,
@@ -43,36 +40,26 @@ GraphSet::GraphSet(std::shared_ptr<GgmlModel> main, const RunnerConfig& config) 
                         "[GGML] all graphs must share one vocabulary");
         m_graphs.push_back(std::move(g));
     }
-
-    // Attention temperature: the constants live in the GGUF for Mistral-3 and DeepSeek-2; Llama-4 hard-codes them.
-    if (m_graphs.front().model->input_size("inp_attn_scale") > 0) {
-        const GgmlModel& m = *m_graphs.front().model;
-        std::string arch;
-        m.gguf_meta_str("general.architecture", arch);
-        if (arch == "llama4") {
-            m_temp_scale = 0.1f, m_temp_offset = 1.0f, m_temp_floor = 8192;
-        } else {
-            m.gguf_meta_f32(arch + ".attention.temperature_scale", m_temp_scale);
-            m_temp_offset = 0.0f;
-            const char* floor_key = arch == "mistral3" ? ".rope.scaling.original_context_length" : ".attention.temperature_length";
-            m.gguf_meta_i32(arch + floor_key, m_temp_floor);
+    // The runners write `tokens` mask rows of stride n_kv; refuse a mask too small for that
+    // (e.g. a NO_FILL reference dump, whose masks are only the occupancy padded to 256 wide).
+    for (const auto& g : m_graphs) {
+        for (const auto& in : g.plan.inputs()) {
+            OPENVINO_ASSERT(in.kind != InputKind::CausalMask || in.size / g.n_kv >= g.tokens,
+                            "[GGML] ",
+                            runner,
+                            ": attention mask ",
+                            in.name,
+                            " has ",
+                            in.size,
+                            " elements, fewer than tokens x n_kv = ",
+                            g.tokens,
+                            " x ",
+                            g.n_kv,
+                            " [producer: ",
+                            g.model->producer().summary(),
+                            "]");
         }
-        OPENVINO_ASSERT(m_temp_scale != 0.0f && m_temp_floor > 0,
-                        "[GGML] the graph takes an attention temperature input, but the model's GGUF gives no scale/length for ",
-                        arch);
     }
-}
-
-void GraphSet::write_attn_scale(GgmlModel& model, const std::vector<int32_t>& positions) const {
-    if (m_temp_scale == 0.0f || model.input_size("inp_attn_scale") == 0) {
-        return;
-    }
-    std::vector<float> scale(model.input_size("inp_attn_scale"), 1.0f);
-    for (size_t i = 0; i < positions.size() && i < scale.size(); i++) {
-        const float steps = std::floor((static_cast<float>(positions[i]) + m_temp_offset) / static_cast<float>(m_temp_floor));
-        scale[i] = std::log(steps + 1.0f) * m_temp_scale + 1.0f;
-    }
-    model.write_input("inp_attn_scale", scale.data(), scale.size() * sizeof(float));
 }
 
 size_t GraphSet::max_tokens() const {

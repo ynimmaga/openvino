@@ -201,30 +201,45 @@ come from the `.gguf`, so no OpenVINO tokenizer model is involved. Greedy decodi
 using ov::ggml_cgraph_loader::GgmlModel;
 
 auto model = GgmlModel::from_cgraph("decoder_b1.json", "model.gguf", "");
-// per step: write inputs, compute, read logits
-model->write_input("inp_tokens", &token, sizeof(int32_t));
-model->write_input("inp_pos", &pos, sizeof(int32_t));
-// ... inp_out_ids, every inp_kv_idx*, every self_kq_mask* ...
+// per step: fill every input by its recipe, compute, read logits
+for (const auto& r : model->input_recipes()) {
+    if (r.kind == "token_ids") model->write_input(r.leaf_id, &token, sizeof(int32_t));
+    else if (r.kind == "positions") model->write_input(r.leaf_id, &pos, sizeof(int32_t));
+    // ... out_ids, kv_idx, causal_mask (params_json: window, alibi), ...
+}
 model->compute();
 std::vector<float> logits(model->logits_size());
 model->read_logits(logits.data());
 ```
 
-Link with `-lopenvino -lopenvino_ggml_cgraph_loader`. llama.cpp auto-names most graph inputs, so
-the loader identifies each input by the op that consumes it and publishes a canonical name:
+Link with `-lopenvino -lopenvino_ggml_cgraph_loader`. llama.cpp auto-names most graph inputs, so the
+dumper classifies each one, checks the classification against the values llama.cpp filled in, and
+records it in the artifact's `"input_recipes"` (keyed by leaf id): a `kind` plus that kind's `params`.
+The loader rejects an artifact in which a per-step input has no recipe; `input_recipes()` lists them and
+each input is written by its `leaf_id`. The kinds the dumpers emit:
 
-| Input | Type | Meaning |
+| Kind | Type | Meaning |
 |---|---|---|
-| `inp_tokens` | i32 | Token ids, one per row |
-| `inp_pos` | i32 | Position of each row |
-| `inp_kv_idx`, `inp_kv_idx_1` | i64 | KV cache slot each row is written to (one per cache; write every name starting with `inp_kv_idx`) |
-| `self_kq_mask*` | f16 | Attention mask, `0` = visible, `-inf` (`0xFC00`) = masked. Size it with `input_size(name)` |
-| `inp_out_ids` | i32 | Which rows produce logits |
-| `embd` | f32 | Embedding input of a `DUMP_VLM_DECODER` graph |
-| `inp_raw` | f32 | Preprocessed pixels of a vision-tower graph |
-| `cache_*` | f16 | KV caches; zeroed at load, persist across `compute()` calls |
-| `mel` | f32 | Whisper encoder input, `[n_mels][2 * n_audio_ctx]` log-mel frames |
-| `embd`, `position`, `KQ_mask`, `inp_kv_idx` | i32, i32, f32, i64 | Whisper decoder inputs (llama.cpp-independent names, kept as whisper.cpp names them); `KQ_mask` is f32 `0` / `-inf` |
+| `token_ids` | i32 | Token ids, one per row |
+| `positions` | i32 | RoPE position of each row; `streams` 4 = M-RoPE, section-major (`[p, p, p, 0]` for text) |
+| `kv_idx` | i64 | KV cache slot each row is written to (one input per cache) |
+| `causal_mask` | f16 / f32 | Attention mask over the cache, `0` = visible, `-inf` (`0xFC00`) = masked; `window` > 0 = sliding window, `alibi` = visible cells hold `-distance` |
+| `bidir_mask` | f16 / f32 | Encoder mask over the rows; `window` > 0 = symmetric window `\|q - k\| <= window / 2` |
+| `out_ids` | i32 | Which rows produce outputs |
+| `attn_temp_scale` | f32 | `log(floor((pos + offset) / floor) + 1) * scale + 1` (Llama-4, Mistral-3, DeepSeek-2) |
+| `ngram_ple_hash` | i32 | n-gram hashed per-layer embedding rows (`ngram`, `per_gram`, `eos`, `multipliers`, `offsets`, `vocab`) |
+| `t5_rel_pos_bucket` | i32 | T5 relative-position buckets (`n_buckets`, `max_distance`) |
+| `recurrent_state_copy` | i32 | Recurrent-state row of each sequence (0 for one sequence) |
+| `zeros` | any | An index the graph reads but selects away; zeros keep it in range |
+| `embeddings` | f32 | Embedding input of a `DUMP_VLM_DECODER` graph (`hidden`) |
+| `image` | f32 | Preprocessed pixels of a vision-tower graph |
+| `audio_features` | f32 | Whisper encoder input, `[n_mels][2 * n_audio_ctx]` log-mel frames |
+| `learned_positions` | i32 | Rows of a learned absolute-position table: the position (BERT encoders, the whisper decoder) |
+| `encoder_states` | f32 | The whisper cross graph's encoder output |
+| `dit_latent`, `dit_context`, `dit_timestep`, `dit_pe`, `dit_text_mask` | f32 | Qwen-Image 2.1 DiT inputs (`channels`, `context`, `head_dim`) |
+
+KV caches (`cache_*`, f16) keep their names; they are zeroed at load and persist across `compute()`
+calls.
 
 `input_names()` lists what a given artifact actually has; `write_input` returns `false` for an
 absent name. Other accessors: `context_size()`, `output_size()`/`read_output()` (all rows, e.g. a

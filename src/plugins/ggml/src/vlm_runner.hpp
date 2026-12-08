@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "input_recipes.hpp"
 #include "openvino/ggml_cgraph_loader/ggml_model.hpp"
 #include "runner.hpp"
 
@@ -27,6 +28,7 @@ public:
 
 private:
     std::shared_ptr<GgmlModel> m_model;
+    std::string m_image;  // the "image" input
     size_t m_px = 0, m_hidden = 0, m_n_tokens = 0;
 };
 
@@ -44,6 +46,7 @@ public:
 
 private:
     std::shared_ptr<GgmlModel> m_model;
+    std::string m_tokens;  // the "token_ids" input
     size_t m_hidden = 0;
     size_t m_rows = 0;  // embedding table rows (vocabulary size); 0 if unknown
 };

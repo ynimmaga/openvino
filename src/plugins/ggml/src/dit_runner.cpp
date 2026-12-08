@@ -16,28 +16,36 @@ namespace ggml_plugin {
 
 namespace {
 
-constexpr size_t CHANNELS = 64;    // packed latent channels per token (16 VAE channels x 2x2 patch)
-constexpr size_t CONTEXT = 4096;   // Qwen3-VL hidden size
-constexpr size_t HEAD_DIM = 128;   // attention head width; the rotary tables carry HEAD_DIM / 2 angles per token
+const std::set<InputKind> DIT_INPUTS{InputKind::DitLatent,
+                                     InputKind::DitContext,
+                                     InputKind::DitTimestep,
+                                     InputKind::DitPe,
+                                     InputKind::DitTextMask};
 
 }  // namespace
 
 DitRunner::Graph DitRunner::describe(std::shared_ptr<GgmlModel> model) {
     Graph g;
-    const size_t mask = model->input_size("dit_mask_0");
+    g.plan = InputPlan(*model, "DitRunner", DIT_INPUTS);
+    const BoundInput& latent = g.plan.require(InputKind::DitLatent);
+    const BoundInput& context = g.plan.require(InputKind::DitContext);
+    const BoundInput& pe = g.plan.require(InputKind::DitPe);
+    const size_t mask = g.plan.require(InputKind::DitTextMask).size;
+    g.plan.require(InputKind::DitTimestep);
+    g.channels = static_cast<size_t>(latent.channels);
+    g.context = static_cast<size_t>(context.context);
+    g.head_dim = static_cast<size_t>(pe.head_dim);
     g.text = static_cast<size_t>(std::lround(std::sqrt(static_cast<double>(mask))));
     OPENVINO_ASSERT(g.text * g.text == mask && g.text > 0, "[GGML] DiT artifact: the text mask is not square");
-    OPENVINO_ASSERT(model->input_size("dit_context") == g.text * CONTEXT,
+    OPENVINO_ASSERT(context.size == g.text * g.context,
                     "[GGML] DiT artifact: the context input is not [",
                     g.text,
                     ", ",
-                    CONTEXT,
+                    g.context,
                     "]");
-    const size_t latent = model->input_size("dit_latent");
-    OPENVINO_ASSERT(latent % CHANNELS == 0, "[GGML] DiT artifact: the latent is not ", CHANNELS, "-channel");
-    g.width = latent / CHANNELS;  // image tokens; the grid shape does not matter to the runner
+    g.width = latent.size / g.channels;  // image tokens; the grid shape does not matter to the runner
     g.height = 1;
-    OPENVINO_ASSERT(model->input_size("dit_pe") == 4 * (HEAD_DIM / 2) * (g.text + g.width),
+    OPENVINO_ASSERT(pe.size == 4 * (g.head_dim / 2) * (g.text + g.width),
                     "[GGML] DiT artifact: the rotary table does not cover ",
                     g.text,
                     " text + ",
@@ -52,13 +60,12 @@ DitRunner::DitRunner(std::shared_ptr<GgmlModel> model, const RunnerConfig& confi
     for (const auto& path : config.buckets) {
         m_graphs.push_back(describe(GgmlModel::from_cgraph(path.string(), model)));
     }
-    m_channels = CHANNELS;
-    m_context = CONTEXT;
-    m_head_dim = HEAD_DIM;
+    m_channels = m_graphs.front().channels;
+    m_context = m_graphs.front().context;
+    m_head_dim = m_graphs.front().head_dim;
     for (const auto& g : m_graphs) {
-        validate_claimed_inputs(*g.model,
-                                {"dit_pe", "dit_mask_0", "dit_latent", "dit_context", "dit_timestep"},
-                                "DitRunner");
+        OPENVINO_ASSERT(g.channels == m_channels && g.context == m_context && g.head_dim == m_head_dim,
+                        "[GGML] DiT graphs disagree on latent channels, context width or head size");
     }
 }
 
@@ -113,6 +120,7 @@ void DitRunner::infer(const TensorMap& inputs, const TensorMap& outputs) {
                        ". Capture another with stable-diffusion.cpp for this prompt length and image size");
     }
     auto& model = *it->model;
+    const auto& plan = it->plan;
 
     // The graph builds the text-to-image joint sequence itself; refuse anything else (image editing, several images).
     const auto* gather = inputs.at("gather_idx")->data<int64_t>();
@@ -149,7 +157,7 @@ void DitRunner::infer(const TensorMap& inputs, const TensorMap& outputs) {
             m[3] = c;   // (1, 1)
         }
     }
-    model.write_input("dit_pe", pe.data(), pe.size() * sizeof(float));
+    model.write_input(plan.require(InputKind::DitPe).name, pe.data(), pe.size() * sizeof(float));
 
     std::vector<float> text_mask(text * text);
     for (size_t q = 0; q < text; q++) {
@@ -157,7 +165,7 @@ void DitRunner::infer(const TensorMap& inputs, const TensorMap& outputs) {
             text_mask[q * text + k] = k <= q ? 0.0f : -std::numeric_limits<float>::infinity();
         }
     }
-    model.write_input("dit_mask_0", text_mask.data(), text_mask.size() * sizeof(float));
+    model.write_input(plan.require(InputKind::DitTextMask).name, text_mask.data(), text_mask.size() * sizeof(float));
 
     auto& out = outputs.at("out_hidden_states");
     out->set_shape({batch, joint, m_channels});
@@ -178,11 +186,13 @@ void DitRunner::infer(const TensorMap& inputs, const TensorMap& outputs) {
                 planar[c * image + t] = lat[t * m_channels + c];
             }
         }
-        model.write_input("dit_latent", planar.data(), planar.size() * sizeof(float));
-        model.write_input("dit_context", context + b * text * m_context, text * m_context * sizeof(float));
+        model.write_input(plan.require(InputKind::DitLatent).name, planar.data(), planar.size() * sizeof(float));
+        model.write_input(plan.require(InputKind::DitContext).name,
+                          context + b * text * m_context,
+                          text * m_context * sizeof(float));
         // GenAI hands over the flow timestep on [0, 1]; stable-diffusion.cpp's graph takes it on [0, 1000]
         const float ts = timestep[n_timesteps == 1 ? 0 : b] * 1000.0f;
-        model.write_input("dit_timestep", &ts, sizeof(ts));
+        model.write_input(plan.require(InputKind::DitTimestep).name, &ts, sizeof(ts));
         OPENVINO_ASSERT(model.compute(), "[GGML] DiT compute failed");
         model.read_output(result.data());
         float* rows = dst + (b * joint + text) * m_channels;

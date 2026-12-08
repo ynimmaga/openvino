@@ -20,3 +20,5 @@ ov_add_plugin(NAME ${TARGET_NAME}
               ADD_CLANG_FORMAT)
 
 target_link_libraries(${TARGET_NAME} PRIVATE openvino_ggml_cgraph_loader)
+# nlohmann/json parses input recipe parameters (src/input_recipes.cpp); vendored for the ONNX frontend.
+target_include_directories(${TARGET_NAME} PRIVATE ${CMAKE_SOURCE_DIR}/thirdparty/json/nlohmann_json/single_include)

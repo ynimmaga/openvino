@@ -65,7 +65,8 @@ struct GgmlModel::Impl {
     ggml_gallocr_t alloc = nullptr;
     ggml_cgraph* gf = nullptr;
     std::map<std::string, ggml_tensor*> wmap;  // gguf tensor name -> uploaded weight
-    size_t n_kv = 0;  // baked into the graph shapes; 0 when unknown
+    size_t n_kv = 0;                           // baked into the graph shapes; 0 when unknown
+    size_t n_tokens = 0;  // rows per forward pass of a decoder / encoder graph; 0 when not recorded
     ProducerInfo producer;
     struct GraphInputRecord {
         std::string id;
@@ -73,10 +74,9 @@ struct GgmlModel::Impl {
         int64_t ne[4] = {1, 1, 1, 1};
         ggml_tensor* tensor = nullptr;
     };
-    /// Every non-constant "is_input" leaf in the artifact, for fail-fast unbound-input checks.
+    /// Every non-constant "is_input" leaf in the artifact; each must have an input recipe.
     std::vector<GraphInputRecord> graph_inputs;
-    // Sliding-window attention: input alias (self_kq_mask*) -> window; absent means full-causal.
-    std::map<std::string, int> swa_window;
+    std::vector<InputRecipe> input_recipes;
     /// Inputs whose value the artifact carries; written once after allocation.
     std::vector<std::pair<ggml_tensor*, std::vector<uint8_t>>> constants;
     Out out;
@@ -86,7 +86,6 @@ struct GgmlModel::Impl {
     std::set<ggml_tensor*> shared_caches;
     /// from_cgraph(json, base, CacheMode::Fresh): weights come from base, every cache is own.
     bool fresh_caches = false;
-    bool alibi = false;  // some attention node has max_bias > 0
     /// Set when some op cannot run on `backend` (e.g. a kernel the GPU backend lacks for these
     /// shapes): the scheduler then runs just those ops on the CPU backend, as llama.cpp does.
     ggml_backend_t cpu = nullptr;
