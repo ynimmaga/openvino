@@ -27,6 +27,7 @@ GraphSet::GraphSet(std::shared_ptr<GgmlModel> main,
         auto model = GgmlModel::from_cgraph(path.string(), m_graphs.front().model);
         Graph g{model->token_count(), model->context_size(), model, InputPlan(*model, runner, allowed)};
         OPENVINO_ASSERT(g.tokens > 0, "[GGML] ", path, " reports no token count");
+        OPENVINO_ASSERT(g.n_kv > 0, "[GGML] ", path, " reports no context size");
         OPENVINO_ASSERT(g.n_kv <= main_n_kv,
                         "[GGML] ",
                         path,
