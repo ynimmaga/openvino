@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "openvino/core/except.hpp"
 #include "openvino/ggml_cgraph_loader/visibility.hpp"
 
 struct ggml_tensor;
@@ -27,6 +28,13 @@ struct ggml_cgraph;
 
 namespace ov {
 namespace ggml_cgraph_loader {
+
+/// A backend buffer (weights, KV caches and inputs, or the graph's compute buffer) could not be
+/// allocated. The GGML plugin catches it to compile the model on the CPU backend instead.
+class OutOfMemory : public ov::Exception {
+public:
+    explicit OutOfMemory(const std::string& what) : ov::Exception(what) {}
+};
 
 /// Producer metadata recorded in an "ov-cgraph-v2" artifact.
 struct ProducerInfo {
