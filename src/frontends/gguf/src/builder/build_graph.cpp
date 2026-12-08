@@ -13,11 +13,13 @@
 namespace ov::frontend::gguf {
 
 std::shared_ptr<const GgufGraph> build_graph(const std::filesystem::path& file) {
-    return load_gguf_builder(file, default_arch_registry())(get_supported_ops());
+    // The component selects the graph the architecture builds; "" is the main decoder graph
+    // (the only component the GGML device runs).
+    return load_gguf_builder(file, default_arch_registry())(get_supported_ops(), /*component=*/"");
 }
 
 std::shared_ptr<const GgufGraph> build_graph(const std::vector<std::filesystem::path>& files) {
-    return load_gguf_builder(files, default_arch_registry())(get_supported_ops());
+    return load_gguf_builder(files, default_arch_registry())(get_supported_ops(), /*component=*/"");
 }
 
 GgufGraphWeight graph_weight(const GgufOp& op) {

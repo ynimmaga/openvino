@@ -61,6 +61,7 @@ const ArchitectureEntry architectures[] = {
     {"exaone", RopeMode::Neox},
     {"exaone-moe", RopeMode::Neox},
     {"exaone4", RopeMode::Neox},
+    {"flint", RopeMode::Neox},
     {"gemma", RopeMode::Neox},
     {"gemma2", RopeMode::Neox},
     {"gemma3", RopeMode::Neox},
