@@ -949,8 +949,22 @@ void build(GgmlModel::Impl& im, const json& doc, const std::string& cgraph_json)
         }
     }
     im.init_contexts();
-    im.n_kv = doc.value("n_kv", 0);
-    im.n_tokens = doc.value("n_tokens", 0);
+    // Optional (0 when absent); a negative value would wrap to a huge size_t.
+    auto count = [&](const char* key) -> size_t {
+        const auto it = doc.find(key);
+        if (it == doc.end())
+            return 0;
+        OPENVINO_ASSERT(it->is_number_integer() && it->get<int64_t>() >= 0,
+                        "[GGML] artifact '",
+                        cgraph_json,
+                        "': '",
+                        key,
+                        "' must be an integer >= 0, got ",
+                        it->dump());
+        return static_cast<size_t>(it->get<int64_t>());
+    };
+    im.n_kv = count("n_kv");
+    im.n_tokens = count("n_tokens");
 
     Loader loader{im, {}};
     loader.build_leaves(doc);

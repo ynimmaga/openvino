@@ -197,9 +197,13 @@ InputPlan::InputPlan(const GgmlModel& model, const std::string& runner, const st
             if (in.ngram < 2 || in.per_gram < 1) {
                 p.fail("'ngram' must be >= 2 and 'per_gram' >= 1");
             }
-            in.n_heads = (in.ngram - 1) * in.per_gram;
+            // bound both by the table lengths first, so the product below cannot overflow
             if (in.multipliers.size() < static_cast<size_t>(in.ngram) ||
-                in.offsets.size() != static_cast<size_t>(in.n_heads) ||
+                in.offsets.size() < static_cast<size_t>(in.per_gram)) {
+                p.fail("the n-gram tables do not match ngram / per_gram or the input's size");
+            }
+            in.n_heads = (in.ngram - 1) * in.per_gram;
+            if (in.offsets.size() != static_cast<size_t>(in.n_heads) ||
                 in.vocab.size() != static_cast<size_t>(in.n_heads) || in.size % static_cast<size_t>(in.n_heads) != 0) {
                 p.fail("the n-gram tables do not match ngram / per_gram or the input's size");
             }
@@ -326,11 +330,14 @@ int32_t t5_rel_pos_bucket(const BoundInput& in, int32_t x, int32_t y) {
     int32_t rel = x - y;
     const int32_t bucket = (rel > 0) * n_buckets;
     rel = std::abs(rel);
+    if (rel < max_exact) {
+        return bucket + rel;  // before the log: log(0) is -inf, and casting it to int is UB
+    }
     int32_t large =
         static_cast<int32_t>(std::floor(max_exact + std::log(1.0 * rel / max_exact) * (n_buckets - max_exact) /
                                                         std::log(1.0 * in.max_distance / max_exact)));
     large = std::min<int32_t>(large, n_buckets - 1);
-    return bucket + (rel < max_exact ? rel : large);
+    return bucket + large;
 }
 
 }  // namespace ggml_plugin

@@ -39,6 +39,26 @@ GraphSet::GraphSet(std::shared_ptr<GgmlModel> main,
                         "[GGML] all graphs must share one vocabulary");
         m_graphs.push_back(std::move(g));
     }
+    // The runners write `tokens` mask rows of stride n_kv; refuse a mask too small for that
+    // (e.g. a NO_FILL reference dump, whose masks are only the occupancy padded to 256 wide).
+    for (const auto& g : m_graphs) {
+        for (const auto& in : g.plan.inputs()) {
+            OPENVINO_ASSERT(in.kind != InputKind::CausalMask || in.size / g.n_kv >= g.tokens,
+                            "[GGML] ",
+                            runner,
+                            ": attention mask ",
+                            in.name,
+                            " has ",
+                            in.size,
+                            " elements, fewer than tokens x n_kv = ",
+                            g.tokens,
+                            " x ",
+                            g.n_kv,
+                            " [producer: ",
+                            g.model->producer().summary(),
+                            "]");
+        }
+    }
 }
 
 size_t GraphSet::max_tokens() const {
