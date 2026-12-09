@@ -245,16 +245,26 @@ size_t GgmlModel::logits_size() const {
     return static_cast<size_t>(m_impl->out.last->ne[0]);
 }
 
-void GgmlModel::read_logits(float* out) const {
-    // With a scheduler the logits may live on the CPU fallback backend; read through the one that owns them.
+namespace {
+
+// With a scheduler the result may live on the CPU fallback backend; read through the one that owns it.
+// Reading through the backend stages the copy in cached host memory (a plain tensor_get on a UMA
+// Vulkan device reads uncached memory).
+void read_last(const GgmlModel::Impl& impl, float* out, size_t nbytes) {
     ggml_backend_t backend =
-        m_impl->sched ? ggml_backend_sched_get_tensor_backend(m_impl->sched, m_impl->out.last) : m_impl->backend;
+        impl.sched ? ggml_backend_sched_get_tensor_backend(impl.sched, impl.out.last) : impl.backend;
     if (!backend) {
-        ggml_backend_tensor_get(m_impl->out.last, out, 0, logits_size() * sizeof(float));
+        ggml_backend_tensor_get(impl.out.last, out, 0, nbytes);
         return;
     }
-    ggml_backend_tensor_get_async(backend, m_impl->out.last, out, 0, logits_size() * sizeof(float));
+    ggml_backend_tensor_get_async(backend, impl.out.last, out, 0, nbytes);
     ggml_backend_synchronize(backend);
+}
+
+}  // namespace
+
+void GgmlModel::read_logits(float* out) const {
+    read_last(*m_impl, out, logits_size() * sizeof(float));
 }
 
 size_t GgmlModel::output_size() const {
@@ -263,7 +273,7 @@ size_t GgmlModel::output_size() const {
 }
 
 void GgmlModel::read_output(float* out) const {
-    ggml_backend_tensor_get(m_impl->out.last, out, 0, output_size() * sizeof(float));
+    read_last(*m_impl, out, output_size() * sizeof(float));
 }
 
 const std::map<std::string, ggml_tensor*>& GgmlModel::externals() const {
@@ -508,13 +518,30 @@ void GgmlModel::zero_recurrent_state() {
 
 // externals is a std::map, so tensors are serialized in name order.
 void GgmlModel::save_recurrent_state(std::vector<uint8_t>& dst) const {
-    dst.clear();
+    size_t total = 0;
     for (const auto& kv : m_impl->out.externals) {
         if (is_recurrent_state(kv.first, m_impl->out.state_names)) {
-            const size_t offset = dst.size();
-            dst.resize(offset + ggml_nbytes(kv.second));
-            ggml_backend_tensor_get(kv.second, dst.data() + offset, 0, ggml_nbytes(kv.second));
+            total += ggml_nbytes(kv.second);
         }
+    }
+    dst.resize(total);
+    // The state lives on m_impl->backend (ctx_ext). Reading it through the backend stages the copy
+    // in cached host memory; a plain tensor_get on a UMA Vulkan device reads uncached memory.
+    ggml_backend_t backend = m_impl->backend;
+    size_t offset = 0;
+    for (const auto& kv : m_impl->out.externals) {
+        if (is_recurrent_state(kv.first, m_impl->out.state_names)) {
+            const size_t n = ggml_nbytes(kv.second);
+            if (backend) {
+                ggml_backend_tensor_get_async(backend, kv.second, dst.data() + offset, 0, n);
+            } else {
+                ggml_backend_tensor_get(kv.second, dst.data() + offset, 0, n);
+            }
+            offset += n;
+        }
+    }
+    if (backend) {
+        ggml_backend_synchronize(backend);
     }
 }
 
