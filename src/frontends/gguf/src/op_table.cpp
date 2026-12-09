@@ -4,6 +4,7 @@
 
 #include "op_table.hpp"
 
+#include "openvino/op/abs.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/cos.hpp"
@@ -17,6 +18,7 @@
 #include "openvino/op/negative.hpp"
 #include "openvino/op/relu.hpp"
 #include "openvino/op/sigmoid.hpp"
+#include "openvino/op/sign.hpp"
 #include "openvino/op/sin.hpp"
 #include "openvino/op/softplus.hpp"
 #include "openvino/op/subtract.hpp"
@@ -89,6 +91,7 @@ std::unordered_map<std::string, CreatorFunction> get_supported_ops() {
         {"GGML_OP_VIEW", op::translate_view},
         {"GGML_OP_WIN_PART", op::translate_win_part},
         {"GGML_OP_WIN_UNPART", op::translate_win_unpart},
+        {"GGML_UNARY_OP_ABS", op::translate_1to1_match_1_input<v0::Abs>},
         {"GGML_UNARY_OP_ELU", op::translate_unary_elu},
         {"GGML_UNARY_OP_EXP", op::translate_1to1_match_1_input<v0::Exp>},
         {"GGML_UNARY_OP_GELU", op::translate_unary_gelu},
@@ -96,6 +99,7 @@ std::unordered_map<std::string, CreatorFunction> get_supported_ops() {
         {"GGML_UNARY_OP_GELU_QUICK", op::translate_unary_gelu_quick},
         {"GGML_UNARY_OP_NEG", op::translate_1to1_match_1_input<v0::Negative>},
         {"GGML_UNARY_OP_RELU", op::translate_1to1_match_1_input<v0::Relu>},
+        {"GGML_UNARY_OP_SGN", op::translate_1to1_match_1_input<v0::Sign>},
         {"GGML_UNARY_OP_SIGMOID", op::translate_1to1_match_1_input<v0::Sigmoid>},
         {"GGML_UNARY_OP_SILU", op::translate_unary_silu},
         {"GGML_UNARY_OP_SOFTPLUS", op::translate_1to1_match_1_input<v4::SoftPlus>},

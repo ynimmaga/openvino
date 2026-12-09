@@ -82,8 +82,12 @@ std::optional<std::string> optimum_routed_experts(GraphEmitter& e,
                                                   const std::string& ffn_norm,
                                                   const std::string& selected,
                                                   const std::string& weights) {
-    if (cfg.has_moe_expert_bias || cfg.moe_swiglu_oai || !e.has_weight(p + "ffn_gate_exps.weight") ||
-        !e.has_weight(p + "ffn_up_exps.weight"))
+    // The fused GatherMatmul layout is converter-only (it lands in model_extra_inputs, which the
+    // GGML plugin does not consume), so it must stay off for graphs the plugin runs. Every other
+    // GGML-device MoE family avoids it through expert biases / the OAI activation; qwen4exp is the
+    // first bias-free plain-SwiGLU MoE, so it is excluded explicitly.
+    if (cfg.has_moe_expert_bias || cfg.moe_swiglu_oai || cfg.arch == "qwen4exp" ||
+        !e.has_weight(p + "ffn_gate_exps.weight") || !e.has_weight(p + "ffn_up_exps.weight"))
         return std::nullopt;
     using namespace ov::op;
     const auto ints = [](std::vector<int64_t> values) {

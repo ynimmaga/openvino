@@ -23,6 +23,7 @@
 #include "builder/blocks/common.hpp"
 #include "builder/blocks/ffn.hpp"
 #include "builder/blocks/gated_delta_net.hpp"
+#include "builder/blocks/qwen4exp.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
@@ -649,7 +650,9 @@ std::shared_ptr<GgufGraph> DecoderBuilder::build() {
     // via the DecoderConfig accessors, so SWA and global layers each get the correct
     // head-size-dependent values (e.g. gemma4 SWA layers use head_size_swa).
 
-    if (m_cfg.n_embd_per_layer > 0) {
+    // qwen4exp's per-layer embedding is the PLE n-gram table only; it has no per-layer input
+    // projection (no per_layer_model_proj / per_layer_proj_norm tensors).
+    if (m_cfg.n_embd_per_layer > 0 && m_cfg.arch != "qwen4exp") {
         build_per_layer_embeddings(cur);
     }
 
@@ -669,6 +672,33 @@ std::shared_ptr<GgufGraph> DecoderBuilder::build() {
         cur = build_eagle3(cur);
     } else if (m_cfg.arch == "dflash") {
         cur = build_dflash(cur);
+    } else if (m_cfg.hc_count > 1) {
+        // qwen4exp: the wide residual starts as hc identical copies of the embedding, every layer
+        // mixes and combines it through the hyper-connections, and the final mixer is the output
+        // norm -- there is no separate one (llama.cpp graph ctor + head_mix).
+        auto res_hc = m_emit.add_op("GGML_OP_RESHAPE",
+                                    "hc_embd",
+                                    {cur},
+                                    6,
+                                    {{"reshape_target", std::vector<int64_t>{1, -1, 1, m_cfg.n_embd}},
+                                     {"special_zero", true}});
+        res_hc = m_emit.add_op("GGML_OP_REPEAT",
+                               "hc_init",
+                               {res_hc},
+                               0,
+                               {{"repeats", std::vector<int64_t>{1, 1, m_cfg.hc_count, 1}}});
+        for (int il = 0; il < m_cfg.n_layer; ++il)
+            res_hc = blocks::qwen4exp_layer(m_emit, m_cfg, m_kv, il, res_hc);
+        const auto head_mix = blocks::hc_mix(m_emit, m_cfg, res_hc, "output_hc_", "head_mix");
+        m_emit.add_weight("output.weight");
+        const std::string logits =
+            m_emit.add_op("GGML_OP_MUL_MAT", "result_output", {"output.weight", head_mix.first});
+        m_emit.validate_hadamard();
+        auto graph = m_emit.graph();
+        graph->model_output_names.insert(graph->model_output_names.begin(), logits);
+        if (m_cfg.has_ple)
+            graph->model_rt_info["ple_n_heads"] = m_cfg.ple_n_heads;
+        return graph;
     } else {
         const int first_layer = m_draft ? m_nextn_layer : 0;
         const int end_layer = m_draft ? m_nextn_layer + 1 : m_cfg.n_layer;

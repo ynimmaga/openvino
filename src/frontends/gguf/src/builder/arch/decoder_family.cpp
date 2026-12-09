@@ -101,7 +101,7 @@ DecoderParameters decoder_family_defaults(const std::string& arch, int layers, i
     p.experts.rescale_down_input = arch == "flint";
     if (is_one_of(arch, {"afmoe", "glm4moe"}))
         p.experts.routing = ExpertRouting::Sigmoid;
-    if (is_one_of(arch, {"qwen35", "qwen35moe", "qwen3next"})) {
+    if (is_one_of(arch, {"qwen35", "qwen35moe", "qwen3next", "qwen4exp"})) {
         p.hybrid.kind = RecurrentKind::GatedDeltaNet;
         p.attention.rope_mode = arch == "qwen3next" ? RopeMode::Neox : RopeMode::Interleaved;
         p.attention.interleaved_q_gate = true;
@@ -110,6 +110,12 @@ DecoderParameters decoder_family_defaults(const std::string& arch, int layers, i
         p.normalization.qk_norm = true;
         p.normalization.qk_full_width = false;
         p.model_contract.batchable_recurrent = true;
+    }
+    if (arch == "qwen4exp") {
+        // llama.cpp: build_moe_ffn(..., LLM_FFN_SILU, /*normalize_weights=*/true, ...,
+        // LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, ...) -- softmax over the selected experts.
+        p.experts.normalize_weights = true;
+        p.experts.softmax_after_topk = true;
     }
     if (is_one_of(arch, {"lfm2", "lfm2moe"})) {
         p.attention.sliding_on_attention_layers = true;
@@ -159,6 +165,14 @@ DecoderParameters resolve_decoder_parameters(const GgufMetadata& metadata,
     if (options.norm_epsilon)
         defaults.normalization.epsilon = *options.norm_epsilon;
     auto p = read_decoder_parameters(metadata, defaults);
+    // llama.cpp's qwen4exp default layer pattern: every 4th layer is full attention, the rest
+    // linear attention; an explicit attention.recurrent_layers key wins.
+    if (p.architecture == "qwen4exp" && p.hybrid.recurrent_layers.empty()) {
+        const int interval = std::max(1, p.hybrid.full_attention_interval);
+        p.hybrid.recurrent_layers.resize(p.dimensions.layers, 1);
+        for (int layer = 0; layer < p.dimensions.layers; ++layer)
+            p.hybrid.recurrent_layers[layer] = ((layer + 1) % interval != 0) ? 1 : 0;
+    }
     // llama.cpp always renormalizes top-K weights for these built-in families.
     p.experts.normalize_weights = defaults.experts.normalize_weights || p.experts.normalize_weights;
     // MiniCPM and Granite store the logit scale as a divisor.

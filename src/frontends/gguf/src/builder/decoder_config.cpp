@@ -135,6 +135,18 @@ DecoderConfig::DecoderConfig(const DecoderParameters& p, const GgufWeightTable& 
     ssm_group_count = p.hybrid.group_count;
     ssm_dt_rank = p.hybrid.time_step_rank;
     ssm_inner_size = p.hybrid.inner_size;
+    hc_count = p.hyper_connections.count;
+    hc_low_rank = p.hyper_connections.low_rank;
+    has_ple = !p.ple.layers.empty();
+    ple_ngram_size = p.ple.ngram_size;
+    ple_conv_kernel = p.ple.conv_kernel;
+    ple_n_heads = static_cast<int>(p.ple.head_offsets.size());
+    ple_head_dim = n_embd_per_layer;
+    ple_eos_token_id = p.ple.eos_token_id;
+    ple_image_token_id = p.ple.image_token_id;
+    ple_head_offsets = p.ple.head_offsets;
+    ple_head_vocab_sizes = p.ple.head_vocab_sizes;
+    ple_layer_multipliers = p.ple.layer_multipliers;
     n_expert = p.experts.count;
     n_expert_used = p.experts.used;
     const int dense_lead = p.experts.dense_lead;
@@ -250,6 +262,7 @@ DecoderConfig::DecoderConfig(const DecoderParameters& p, const GgufWeightTable& 
                           : !p.hybrid.recurrent_layers.empty() ? p.hybrid.recurrent_layers.at(il) != 0
                                                                : p.hybrid.full_attention_interval > 0 &&
                                                                      (il + 1) % p.hybrid.full_attention_interval != 0;
+        layer.ple = std::find(p.ple.layers.begin(), p.ple.layers.end(), il) != p.ple.layers.end();
     }
     std::string attention_probe = "blk.0.";
     int attention_layer = 0;

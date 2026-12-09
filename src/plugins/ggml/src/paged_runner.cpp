@@ -44,8 +44,38 @@ PagedDecoderRunner::PagedDecoderRunner(std::shared_ptr<GgmlModel> model, const R
     OPENVINO_ASSERT(m_graphs.max_n_kv() >= 2 * BLOCK_SIZE, "[GGML] paged decoder: n_kv is too small");
     m_pool_blocks = m_graphs.max_n_kv() / BLOCK_SIZE - 1;  // block 0 holds the scratch slots
 
+    const auto& main = m_graphs.main();
+    const auto names = main.input_names();
+    {
+        std::string arch;
+        main.gguf_meta_str("general.architecture", arch);
+        int32_t ngram = 0, per_gram = 0, eos = 0;
+        if (main.gguf_meta_i32(arch + ".ple.ngram_size", ngram) && ngram > 1) {
+            main.gguf_meta_i32(arch + ".ple.heads_per_ngram", per_gram);
+            main.gguf_meta_i32(arch + ".ple.eos_token_id", eos);
+            OPENVINO_ASSERT(main.gguf_meta_u64_array(arch + ".ple.layer_multipliers", m_ple.multipliers) &&
+                                main.gguf_meta_u64_array(arch + ".ple.head_offsets", m_ple.offsets) &&
+                                main.gguf_meta_u64_array(arch + ".ple.head_vocab_sizes", m_ple.vocab),
+                            "[GGML] the GGUF declares n-gram embeddings but not their hash tables");
+            m_ple.ngram = ngram;
+            m_ple.per_gram = per_gram;
+            m_ple.eos = eos;
+            m_ple.n_heads = (ngram - 1) * per_gram;
+            for (const auto& name : names) {
+                if (starts_with(name, "leaf_") &&
+                    main.input_size(name) == static_cast<size_t>(m_ple.n_heads) * m_graphs.graphs().front().tokens) {
+                    m_ple.input = name;
+                }
+            }
+            OPENVINO_ASSERT(!m_ple.input.empty(), "[GGML] cannot find the n-gram embedding index input in the graph");
+        }
+    }
+
     for (const auto& g : m_graphs.graphs()) {
         std::set<std::string> claimed{"inp_pos", "inp_out_ids", "inp_attn_scale", "rs_s_copy"};
+        if (!m_ple.input.empty()) {
+            claimed.insert(m_ple.input);
+        }
         for (const auto& name : g.model->input_names()) {
             if (starts_with(name, "inp_tokens") || starts_with(name, "inp_mixed") ||
                 starts_with(name, "inp_kv_idx") || is_mask_input(name)) {
@@ -103,6 +133,10 @@ void PagedDecoderRunner::sync_forked_blocks(const ov::SoPtr<ov::ITensor>& key_ca
         const uint32_t own = static_cast<uint32_t>(b) + 1;
         if (tag != 0 && tag != own) {
             m_graphs.main().copy_cache_slots(tag * BLOCK_SIZE, (b + 1) * BLOCK_SIZE, BLOCK_SIZE);
+            // the forked slots inherit the source slots' tokens for the n-gram hash
+            for (size_t i = 0; i < BLOCK_SIZE; i++) {
+                m_slot_tokens[(b + 1) * BLOCK_SIZE + i] = m_slot_tokens[tag * BLOCK_SIZE + i];
+            }
         }
         std::memcpy(bytes + b * BLOCK_SIZE, &own, sizeof(own));
     }
@@ -172,6 +206,40 @@ void PagedDecoderRunner::forward(const std::vector<Row>& rows,
             model->write_input(name, mask.data(), mask.size() * sizeof(uint16_t));
         }
     }
+    if (!m_ple.input.empty()) {
+        // llama.cpp's llm_graph_input_qwen4exp_ple: hash the token with its predecessors (an EOS,
+        // or the start of the sequence, cuts the context) for each n-gram size and head. The
+        // predecessors' tokens live in the KV slots, tracked host-side in m_slot_tokens.
+        const int64_t n_prev = m_ple.ngram - 1;
+        std::vector<int32_t> idx(static_cast<size_t>(m_ple.n_heads) * bucket, 0);
+        for (size_t i = 0; i < n; ++i) {
+            const Row& r = rows[i];
+            m_slot_tokens[r.slot] = static_cast<int32_t>(r.token);
+            std::vector<int64_t> ctx(m_ple.ngram);
+            ctx[0] = r.token;
+            bool cut = false;
+            for (int64_t s = 1; s <= n_prev; s++) {
+                const int64_t t = (cut || r.seq_index < static_cast<size_t>(s))
+                                      ? -1
+                                      : m_slot_tokens[slot_of(tables[r.seq], r.seq_index - s)];
+                cut = cut || t < 0 || t == m_ple.eos;
+                ctx[s] = cut ? m_ple.eos : t;
+            }
+            for (int64_t n2 = 2; n2 <= m_ple.ngram; n2++) {
+                uint64_t mixed = static_cast<uint64_t>(ctx[0]) * m_ple.multipliers[0];
+                for (int64_t j = 1; j < n2; j++) {
+                    mixed ^= static_cast<uint64_t>(ctx[j]) * m_ple.multipliers[j];
+                }
+                const int64_t base = (n2 - 2) * m_ple.per_gram;
+                for (int64_t g = 0; g < m_ple.per_gram; g++) {
+                    const size_t h = static_cast<size_t>(base + g);
+                    idx[i * m_ple.n_heads + h] = static_cast<int32_t>(mixed % m_ple.vocab[h] + m_ple.offsets[h]);
+                }
+            }
+        }
+        model->write_input(m_ple.input, idx.data(), idx.size() * sizeof(int32_t));
+    }
+
     OPENVINO_ASSERT(model->compute(), "[GGML] paged decoder compute failed");
 
     const bool any_sampled = std::any_of(rows.begin(), rows.end(), [](const Row& r) {

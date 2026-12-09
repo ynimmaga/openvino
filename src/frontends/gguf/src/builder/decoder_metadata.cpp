@@ -254,6 +254,36 @@ DecoderParameters read_decoder_parameters(const GgufMetadata& m, DecoderParamete
     hybrid.inner_size = integer(m, key("ssm.inner_size"), hybrid.inner_size);
     hybrid.full_attention_interval = integer(m, key("full_attention_interval"), hybrid.full_attention_interval);
     hybrid.nextn_layers = integer(m, key("nextn_predict_layers"), hybrid.nextn_layers);
+    auto& hc = p.hyper_connections;
+    hc.count = integer(m, key("hyper_connection.count"), hc.count);
+    hc.low_rank = integer(m, key("hyper_connection.low_rank"), hc.low_rank);
+    auto& ple = p.ple;
+    ple.layers = integers(m, key("ple.layers"));
+    ple.ngram_size = integer(m, key("ple.ngram_size"), ple.ngram_size);
+    ple.heads_per_ngram = integer(m, key("ple.heads_per_ngram"), ple.heads_per_ngram);
+    ple.conv_kernel = integer(m, key("ple.conv_kernel"), ple.conv_kernel);
+    const auto to_u32 = [&](const std::vector<int64_t>& values, const std::string& what) {
+        std::vector<uint32_t> result;
+        result.reserve(values.size());
+        for (const auto value : values) {
+            OPENVINO_ASSERT(value >= 0 && value <= std::numeric_limits<uint32_t>::max(),
+                            "[GGUF] '",
+                            what,
+                            "' exceeds uint32 range");
+            result.push_back(static_cast<uint32_t>(value));
+        }
+        return result;
+    };
+    if (m.has(key("ple.head_offsets")))
+        ple.head_offsets = to_u32(m.get_int_array(key("ple.head_offsets")), key("ple.head_offsets"));
+    if (m.has(key("ple.head_vocab_sizes")))
+        ple.head_vocab_sizes = to_u32(m.get_int_array(key("ple.head_vocab_sizes")), key("ple.head_vocab_sizes"));
+    if (m.has(key("ple.layer_multipliers"))) {
+        const auto multipliers = m.get_int_array(key("ple.layer_multipliers"));
+        ple.layer_multipliers.assign(multipliers.begin(), multipliers.end());
+    }
+    ple.eos_token_id = integer(m, key("ple.eos_token_id"), ple.eos_token_id);
+    ple.image_token_id = integer(m, key("ple.image_token_id"), ple.image_token_id);
     const auto recurrent_key = key("attention.recurrent_layers");
     if (m.has(recurrent_key)) {
         const auto value = m.get_int(recurrent_key);

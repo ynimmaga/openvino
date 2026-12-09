@@ -114,6 +114,27 @@ struct GGUF_FRONTEND_API DecoderHybrid {
     std::vector<int32_t> recurrent_layers;
 };
 
+// qwen4exp hyper-connections: the residual is `count` parallel streams [n_embd, count, T] mixed
+// by a down/up gate pair per sublayer (llama.cpp dsv4 hc_mix/hc_combine).
+struct GGUF_FRONTEND_API DecoderHyperConnections {
+    int count = 0;
+    int low_rank = 0;
+};
+
+// qwen4exp PLE n-gram module on selected linear-attention layers: gathers n_heads rows of the
+// per-layer token embedding table (row = host-side XOR-rolling hash of the n-gram % head vocab).
+struct GGUF_FRONTEND_API DecoderPle {
+    std::vector<int32_t> layers;
+    int ngram_size = 0;
+    int heads_per_ngram = 0;
+    int conv_kernel = 0;
+    int64_t eos_token_id = 0;
+    int64_t image_token_id = 0;
+    std::vector<uint32_t> head_offsets;
+    std::vector<uint32_t> head_vocab_sizes;
+    std::vector<uint64_t> layer_multipliers;
+};
+
 // Sparse overrides describe layer inputs; execution and cache plans remain internal.
 struct GGUF_FRONTEND_API DecoderLayerOverrides {
     std::optional<int> query_heads;
@@ -142,6 +163,8 @@ struct GGUF_FRONTEND_API DecoderParameters {
     DecoderAttention attention;
     DecoderExperts experts;
     DecoderHybrid hybrid;
+    DecoderHyperConnections hyper_connections;
+    DecoderPle ple;
     DecoderDraft draft;
     bool parallel_ffn = false;
     int deepstack_layers = 0;

@@ -71,6 +71,7 @@ std::string gated_delta_net(GraphEmitter& e, const DecoderConfig& cfg, int il, c
     std::string alpha_base = p + "ssm_alpha", beta_base = p + "ssm_beta";
     std::string conv_base = p + "ssm_conv1d", a_base = p + "ssm_a", dt_base = p + "ssm_dt";
     const bool qwen3next = cfg.arch == "qwen3next";
+    const bool qwen4exp = cfg.arch == "qwen4exp";
     if (qwen3next)
         OPENVINO_ASSERT(H_v >= H_k && H_v % H_k == 0, "[GGUF] Gated-DeltaNet requires an integral V/K head ratio");
     if (qwen3next && !e.has_weight(qkv_base + ".weight")) {
@@ -120,7 +121,9 @@ std::string gated_delta_net(GraphEmitter& e, const DecoderConfig& cfg, int il, c
     }
     bool gqa_grouped = qwen3next;
     const bool grouped_hadamard = e.has_grouped_hadamard_gdn();
-    if (!gqa_grouped && (!e.has_hadamard() || grouped_hadamard) && H_v != H_k && H_v % H_k == 0) {
+    // qwen4exp's fused attn_qkv_gate/ssm_beta_alpha rows are split by activation views, so there
+    // are no per-V-head weights to reorder; the op takes gqa_grouped=false and tiles at runtime.
+    if (!qwen4exp && !gqa_grouped && (!e.has_hadamard() || grouped_hadamard) && H_v != H_k && H_v % H_k == 0) {
         const int64_t rep = H_v / H_k;
         std::vector<int64_t> src(H_v);
         for (int64_t n = 0; n < H_v; ++n) {
@@ -170,47 +173,68 @@ std::string gated_delta_net(GraphEmitter& e, const DecoderConfig& cfg, int il, c
     }
 
     // ---- input projections ----
-    e.add_weight(qkv_base + ".weight");
-    auto qkv = e.add_op("GGML_OP_MUL_MAT", p + "qkv_mixed", {qkv_base + ".weight", attn_norm});
-
-    // Merge compatible projections without widening z. Standalone FP32 scalar projections
-    // remain separate so their bias and activations can fuse into FCs.
-    std::string z, beta, alpha;
-    const bool dense_gates = e.weight_qtype(beta_base) == GGUF_TYPE_F32 && e.weight_qtype(alpha_base) == GGUF_TYPE_F32;
-    const bool ba = (!dense_gates || !e.has_hadamard()) && concatenable_rows(e, beta_base, alpha_base);
-    const bool zba = ba && !e.has_hadamard() && (!dense_gates || e.weight_qtype(gate_base) == GGUF_TYPE_F32) &&
-                     concatenable_rows(e, gate_base, beta_base);
-    if (zba) {
-        concat_weight_rows(e,
-                           p + "ssm_z_beta_alpha.weight",
-                           {gate_base + ".weight", beta_base + ".weight", alpha_base + ".weight"});
-        auto zba_out = e.add_op("GGML_OP_MUL_MAT", p + "z_beta_alpha", {p + "ssm_z_beta_alpha.weight", attn_norm});
-        z = e.add_op("GGML_OP_VIEW", p + "z", {zba_out}, 3, {{"view_slice", std::vector<int64_t>{3, 0, value_dim}}});
-        beta = e.add_op("GGML_OP_VIEW",
-                        p + "beta",
-                        {zba_out},
-                        3,
-                        {{"view_slice", std::vector<int64_t>{3, value_dim, H_v}}});
-        alpha = e.add_op("GGML_OP_VIEW",
-                         p + "alpha",
-                         {zba_out},
-                         3,
-                         {{"view_slice", std::vector<int64_t>{3, value_dim + H_v, H_v}}});
-    } else if (ba && !dense_gates) {
-        e.add_weight(gate_base + ".weight");
-        z = e.add_op("GGML_OP_MUL_MAT", p + "z", {gate_base + ".weight", attn_norm});
-        concat_weight_rows(e, p + "ssm_beta_alpha.weight", {beta_base + ".weight", alpha_base + ".weight"});
+    std::string qkv, z, beta, alpha;
+    if (qwen4exp) {
+        // llama.cpp wqkv_z / ssm_beta_alpha_cat: one matmul each over the fused rows, split by
+        // activation views after (the plugin does not emit subset weight gathers).
+        e.add_weight(p + "attn_qkv_gate.weight");
+        auto qkvz = e.add_op("GGML_OP_MUL_MAT", p + "qkv_mixed", {p + "attn_qkv_gate.weight", attn_norm});
+        qkv = e.add_op("GGML_OP_VIEW",
+                       p + "qkvz_qkv",
+                       {qkvz},
+                       3,
+                       {{"view_slice", std::vector<int64_t>{3, 0, 2 * key_dim + value_dim}}});
+        z = e.add_op("GGML_OP_VIEW",
+                     p + "z",
+                     {qkvz},
+                     3,
+                     {{"view_slice", std::vector<int64_t>{3, 2 * key_dim + value_dim, value_dim}}});
+        e.add_weight(p + "ssm_beta_alpha.weight");
         auto ba_out = e.add_op("GGML_OP_MUL_MAT", p + "beta_alpha", {p + "ssm_beta_alpha.weight", attn_norm});
         beta = e.add_op("GGML_OP_VIEW", p + "beta", {ba_out}, 3, {{"view_slice", std::vector<int64_t>{3, 0, H_v}}});
         alpha = e.add_op("GGML_OP_VIEW", p + "alpha", {ba_out}, 3, {{"view_slice", std::vector<int64_t>{3, H_v, H_v}}});
     } else {
-        const std::map<std::string, ov::Any> gate_attrs{{"activation_rank", dense_gates ? 3 : 4}};
-        e.add_weight(gate_base + ".weight");
-        z = e.add_op("GGML_OP_MUL_MAT", p + "z", {gate_base + ".weight", attn_norm});
-        e.add_weight(beta_base + ".weight");
-        beta = e.add_op("GGML_OP_MUL_MAT", p + "beta", {beta_base + ".weight", attn_norm}, 0, gate_attrs);
-        e.add_weight(alpha_base + ".weight");
-        alpha = e.add_op("GGML_OP_MUL_MAT", p + "alpha", {alpha_base + ".weight", attn_norm}, 0, gate_attrs);
+        e.add_weight(qkv_base + ".weight");
+        qkv = e.add_op("GGML_OP_MUL_MAT", p + "qkv_mixed", {qkv_base + ".weight", attn_norm});
+
+        // Merge compatible projections without widening z. Standalone FP32 scalar projections
+        // remain separate so their bias and activations can fuse into FCs.
+        const bool dense_gates = e.weight_qtype(beta_base) == GGUF_TYPE_F32 && e.weight_qtype(alpha_base) == GGUF_TYPE_F32;
+        const bool ba = (!dense_gates || !e.has_hadamard()) && concatenable_rows(e, beta_base, alpha_base);
+        const bool zba = ba && !e.has_hadamard() && (!dense_gates || e.weight_qtype(gate_base) == GGUF_TYPE_F32) &&
+                         concatenable_rows(e, gate_base, beta_base);
+        if (zba) {
+            concat_weight_rows(e,
+                               p + "ssm_z_beta_alpha.weight",
+                               {gate_base + ".weight", beta_base + ".weight", alpha_base + ".weight"});
+            auto zba_out = e.add_op("GGML_OP_MUL_MAT", p + "z_beta_alpha", {p + "ssm_z_beta_alpha.weight", attn_norm});
+            z = e.add_op("GGML_OP_VIEW", p + "z", {zba_out}, 3, {{"view_slice", std::vector<int64_t>{3, 0, value_dim}}});
+            beta = e.add_op("GGML_OP_VIEW",
+                            p + "beta",
+                            {zba_out},
+                            3,
+                            {{"view_slice", std::vector<int64_t>{3, value_dim, H_v}}});
+            alpha = e.add_op("GGML_OP_VIEW",
+                             p + "alpha",
+                             {zba_out},
+                             3,
+                             {{"view_slice", std::vector<int64_t>{3, value_dim + H_v, H_v}}});
+        } else if (ba && !dense_gates) {
+            e.add_weight(gate_base + ".weight");
+            z = e.add_op("GGML_OP_MUL_MAT", p + "z", {gate_base + ".weight", attn_norm});
+            concat_weight_rows(e, p + "ssm_beta_alpha.weight", {beta_base + ".weight", alpha_base + ".weight"});
+            auto ba_out = e.add_op("GGML_OP_MUL_MAT", p + "beta_alpha", {p + "ssm_beta_alpha.weight", attn_norm});
+            beta = e.add_op("GGML_OP_VIEW", p + "beta", {ba_out}, 3, {{"view_slice", std::vector<int64_t>{3, 0, H_v}}});
+            alpha = e.add_op("GGML_OP_VIEW", p + "alpha", {ba_out}, 3, {{"view_slice", std::vector<int64_t>{3, H_v, H_v}}});
+        } else {
+            const std::map<std::string, ov::Any> gate_attrs{{"activation_rank", dense_gates ? 3 : 4}};
+            e.add_weight(gate_base + ".weight");
+            z = e.add_op("GGML_OP_MUL_MAT", p + "z", {gate_base + ".weight", attn_norm});
+            e.add_weight(beta_base + ".weight");
+            beta = e.add_op("GGML_OP_MUL_MAT", p + "beta", {beta_base + ".weight", attn_norm}, 0, gate_attrs);
+            e.add_weight(alpha_base + ".weight");
+            alpha = e.add_op("GGML_OP_MUL_MAT", p + "alpha", {alpha_base + ".weight", attn_norm}, 0, gate_attrs);
+        }
     }
 
     // beta = sigmoid(ssm_beta @ x), one scalar per v-head
@@ -296,14 +320,18 @@ std::string gated_delta_net(GraphEmitter& e, const DecoderConfig& cfg, int il, c
     graph.recurrent_states.emplace_back(ss, new_state);
 
     // ---- gated output norm + projection ----
-    // build_norm_gated: rms_norm(attn, ssm_norm) * silu(z), normalizing the head_v axis.
+    // build_norm_gated: rms_norm(attn, ssm_norm) * gate(z), normalizing the head_v axis.
+    // llama.cpp's qwen4exp is "the one numerical difference from Qwen3.5's GDN: sigmoid output
+    // gate, not silu".
     auto out = rms_norm(e, attn, p + "ssm_norm.weight", p + "gdn_norm", cfg.rms_eps);
     auto z_4d = e.add_op("GGML_OP_RESHAPE",
                          p + "z_4d",
                          {z},
                          6,
                          {{"reshape_target", std::vector<int64_t>{0, -1, H_v, head_v}}, {"special_zero", true}});
-    auto z_silu = e.add_op("GGML_UNARY_OP_SILU", p + "z_silu", {z_4d});
+    auto z_silu = e.add_op(qwen4exp ? "GGML_UNARY_OP_SIGMOID" : "GGML_UNARY_OP_SILU",
+                           p + "z_gated",
+                           {z_4d});
     out = e.add_op("GGML_OP_MUL", p + "gdn_gated", {out, z_silu});
     out = e.add_op("GGML_OP_RESHAPE",
                    p + "gdn_merged",

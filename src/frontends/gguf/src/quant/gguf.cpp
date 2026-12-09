@@ -359,6 +359,7 @@ ov::Shape get_shape(const GgufTensor& tensor) {
 }
 
 GgufWeight::GgufWeight(const ov::Tensor& tensor) : data(tensor), shape(tensor.get_shape()) {
+    native = false;  // builder-generated data, not a tensor of the file
     for (const auto type : {GGUF_TYPE_F32,
                             GGUF_TYPE_F16,
                             GGUF_TYPE_BF16,

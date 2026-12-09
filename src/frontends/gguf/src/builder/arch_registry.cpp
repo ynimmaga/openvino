@@ -103,6 +103,7 @@ const ArchitectureEntry architectures[] = {
     {"qwen3vl", RopeMode::Interleaved},
     {"qwen3vlmoe", RopeMode::Interleaved},
     {"qwen3moe", RopeMode::Neox},
+    {"qwen4exp", RopeMode::Interleaved},
     {"smollm3", RopeMode::Normal},
     {"spark2_5", RopeMode::Neox},
 };

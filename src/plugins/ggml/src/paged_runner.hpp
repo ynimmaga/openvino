@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <unordered_map>
+
 #include "graph_set.hpp"
 
 namespace ov {
@@ -59,6 +61,17 @@ private:
     GraphSet m_graphs;
     size_t m_vocab = 0, m_pool_blocks = 0;
     std::vector<float> m_row_logits;
+
+    // Qwen4's PLE n-gram rows (see DecoderRunner for the same table): the graph takes the row
+    // indices as an input only the host can compute.
+    struct Ple {
+        int64_t ngram = 0, per_gram = 0, n_heads = 0, eos = 0;
+        std::vector<uint64_t> multipliers, offsets, vocab;
+        std::string input;  // the graph input holding [n_heads, rows] indices
+    } m_ple;
+    // The token each KV slot holds, for the n-gram predecessors across calls (llama.cpp keeps the
+    // same in its KV cells).
+    std::unordered_map<size_t, int32_t> m_slot_tokens;
 };
 
 }  // namespace ggml_plugin

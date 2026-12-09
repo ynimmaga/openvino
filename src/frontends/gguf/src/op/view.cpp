@@ -9,12 +9,14 @@
 
 #include "op_table.hpp"
 #include "openvino/frontend/exception.hpp"
+#include "openvino/op/add.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/slice.hpp"
+#include "openvino/op/subtract.hpp"
 #include "utils.hpp"
 
 namespace ov::frontend::gguf::op {
@@ -83,10 +85,13 @@ OutputVector translate_view(const NodeContext& context) {
 
     const auto& output_shape = context.get_output_shape();
     const auto& input_shape = context.get_input_shape(0);
-    if ((output_shape.is_static() && ov::shape_size(output_shape.to_shape()) == 0) ||
-        (input_shape.is_static() && ov::shape_size(input_shape.to_shape()) == 0)) {
-        // Empty recurrent-cache reorder views have no values and their CPY
-        // consumer is routed directly to the cache base tensor.
+    // Empty recurrent-cache reorder views have no values and their CPY consumer is routed directly
+    // to the cache base tensor. Only slice-less (whole-tensor) views qualify: a view_slice view
+    // that SHRINKS an axis must stay a real slice even when a dynamic token axis validates as 0,
+    // or the shape change would be lost for its consumers (e.g. the qwen4exp hc_mix split).
+    const bool has_slice = context.get_attribute<std::vector<int64_t>>("view_slice", {}).size() == 3;
+    if (!has_slice && ((output_shape.is_static() && ov::shape_size(output_shape.to_shape()) == 0) ||
+                       (input_shape.is_static() && ov::shape_size(input_shape.to_shape()) == 0))) {
         return {context.get_input(0)};
     }
 
@@ -245,8 +250,22 @@ OutputVector translate_view(const NodeContext& context) {
             // A negative start is an end-anchored TAIL slice (conv_state_last: last d_conv-1 columns
             // of a dynamic-length conv window); its end must run to the axis end, not start+len (which
             // would be <= 0). A non-negative start is an absolute sub-range, ending at start+len.
-            const int64_t end_val = start < 0 ? std::numeric_limits<int64_t>::max() : start + len;
-            auto end = ov::op::v0::Constant::create(ov::element::i64, {1}, {end_val});
+            // A non-positive LENGTH with a non-negative start is the start-anchored dynamic window of
+            // the qwen4exp PLE conv taps: [start, axis_end + len) on a [hist+T] axis, whose length T is
+            // dynamic (the same convention the GGML plugin applies in its own VIEW translation; the
+            // last tap has len == 0, i.e. it runs to the axis end).
+            std::shared_ptr<ov::Node> end;
+            if (len <= 0 && start >= 0) {
+                auto shape_node = std::make_shared<ov::op::v3::ShapeOf>(input, ov::element::i64);
+                auto axis_node = ov::op::v0::Constant::create(ov::element::i64, {1}, {axis});
+                auto axis_len =
+                    std::make_shared<ov::op::v8::Gather>(shape_node, axis_node, ov::op::v0::Constant::create(ov::element::i64, {}, {0}));
+                end = std::make_shared<ov::op::v1::Add>(
+                    axis_len, ov::op::v0::Constant::create(ov::element::i64, {1}, {len}));
+            } else {
+                const int64_t end_val = start < 0 ? std::numeric_limits<int64_t>::max() : start + len;
+                end = ov::op::v0::Constant::create(ov::element::i64, {1}, {end_val});
+            }
             auto step = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
             auto axes = ov::op::v0::Constant::create(ov::element::i64, {1}, {axis});
             result = std::make_shared<ov::op::v8::Slice>(input, begin, end, step, axes);

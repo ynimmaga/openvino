@@ -86,6 +86,20 @@ struct DecoderConfig {
     int ssm_dt_rank = 0;      // num_v_heads
     int ssm_inner_size = 0;   // d_inner = num_v_heads * head_v_dim
 
+    // ---- qwen4exp hyper-connections + PLE ----
+    int hc_count = 0;     // parallel residual streams [n_embd, hc_count, T]
+    int hc_low_rank = 0;  // hc down output rows before the hc inject rows
+    bool has_ple = false;
+    int ple_ngram_size = 0;
+    int ple_conv_kernel = 0;
+    int ple_n_heads = 0;  // (ngram_size - 1) * heads_per_ngram
+    int ple_head_dim = 0;
+    int64_t ple_eos_token_id = 0;
+    int64_t ple_image_token_id = 0;
+    std::vector<uint32_t> ple_head_offsets;
+    std::vector<uint32_t> ple_head_vocab_sizes;
+    std::vector<uint64_t> ple_layer_multipliers;
+
     // Pre-norm key suffixes; GPT-OSS uses post_attention_norm for its pre-FFN norm.
     std::string attn_norm_key{"attn_norm.weight"};
     std::string ffn_norm_key{"ffn_norm.weight"};
@@ -143,6 +157,10 @@ struct DecoderConfig {
     bool is_recurrent_layer(int il) const {
         return m_layers.at(il).recurrent;
     }
+    // True when layer `il` carries the qwen4exp PLE n-gram module.
+    bool layer_has_ple(int il) const {
+        return m_layers.at(il).ple;
+    }
     int layer_head_size(int il) const {
         return m_layers.at(il).head_size;
     }
@@ -171,6 +189,7 @@ private:
         bool swa = false;
         bool moe = false;
         bool recurrent = false;
+        bool ple = false;
         bool rope_enabled = true;
         int head_size = 0;
         int n_head = 0;

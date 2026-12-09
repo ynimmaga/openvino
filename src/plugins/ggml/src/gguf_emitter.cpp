@@ -321,6 +321,13 @@ private:
             t = new_external(GGML_TYPE_I32, static_cast<int64_t>(m_shape.outputs), 1, name);
         } else if (name == "inp_kv_idx") {
             t = new_external(GGML_TYPE_I64, T, 1, name);
+        } else if (name == "leaf_ple_rows") {
+            // qwen4exp PLE n-gram index rows: host-computed by the runners from the token history
+            // (see decoder_runner.cpp), one int32 row per head and token.
+            const auto it = m_graph.model_rt_info.find("ple_n_heads");
+            OPENVINO_ASSERT(it != m_graph.model_rt_info.end(),
+                            "[GGML] the graph has a leaf_ple_rows input without ple_n_heads rt_info");
+            t = new_external(GGML_TYPE_I32, it->second.as<int>() * T, 1, name);
         } else if (starts_with(name, "self_kq_mask")) {
             t = new_external(GGML_TYPE_F16, KV, T, name);
             if (name == "self_kq_mask_swa" && m_graph.swa_window_size > 0) {
@@ -1038,7 +1045,9 @@ private:
             const int d = dim_of(view[0], x.rank);
             const int64_t dim = x.t->ne[d];
             const int64_t start = view[1] < 0 ? view[1] + dim : view[1];
-            const int64_t length = view[2] < 0 ? dim + view[2] - start : view[2];
+            // A non-positive length is start-anchored and end-relative: [start, dim + len); the
+            // qwen4exp PLE conv taps use this for dynamic token windows (the last tap has len 0).
+            const int64_t length = view[2] <= 0 ? dim + view[2] - start : view[2];
             t = slice(x, d, start, length, op);
         } else if (type == "GGML_OP_SQR") {
             t = ggml_sqr(m_ctx, in(0).t);
@@ -1056,6 +1065,18 @@ private:
             t = ggml_mean(m_ctx, contiguous(in(0).t));
         } else if (type == "GGML_OP_CLAMP") {
             t = ggml_clamp(m_ctx, in(0).t, required_attr<float>(op, "clamp_min"), required_attr<float>(op, "clamp_max"));
+        } else if (type == "GGML_OP_REPEAT") {
+            // "repeats" is in OpenVINO axis order; ggml axes are reversed. The pinned ggml's
+            // ggml_repeat takes a shape tensor, so build one from the repeated input shape.
+            const auto repeats = required_attr<std::vector<int64_t>>(op, "repeats");
+            OPENVINO_ASSERT(repeats.size() <= 4, "[GGML] REPEAT repeats must have at most 4 entries");
+            int64_t rep[4] = {1, 1, 1, 1};
+            for (size_t d = 0; d < repeats.size(); ++d)
+                rep[repeats.size() - 1 - d] = repeats[d];
+            ggml_tensor* shape =
+                ggml_new_tensor_4d(m_ctx, in(0).t->type, in(0).t->ne[0] * rep[0], in(0).t->ne[1] * rep[1],
+                                   in(0).t->ne[2] * rep[2], in(0).t->ne[3] * rep[3]);
+            t = ggml_repeat(m_ctx, in(0).t, shape);
         }
         if (!t) {
             std::string attrs;
