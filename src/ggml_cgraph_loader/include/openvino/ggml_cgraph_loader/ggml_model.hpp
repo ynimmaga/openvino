@@ -126,6 +126,9 @@ public:
     bool is_persistent_state(const std::string& name) const;
     /// Zero all of it, to start a new sequence.
     void zero_recurrent_state();
+    /// Copy all of it to / from host memory, to switch between sequences.
+    void save_recurrent_state(std::vector<uint8_t>& dst) const;
+    void load_recurrent_state(const std::vector<uint8_t>& src);
 
     /// Named results besides the last node: nodes the artifact flags "is_output" (e.g. whisper's
     /// cross-attention scores). They are kept intact through compute(); f32 only.

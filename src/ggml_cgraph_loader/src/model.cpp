@@ -490,12 +490,45 @@ bool GgmlModel::is_persistent_state(const std::string& name) const {
     return name.rfind("cache_", 0) == 0 || m_impl->out.state_names.count(name) > 0;
 }
 
+namespace {
+
+bool is_recurrent_state(const std::string& name, const std::set<std::string>& state_names) {
+    return name.rfind("cache_r_", 0) == 0 || name.rfind("cache_s_", 0) == 0 || state_names.count(name) > 0;
+}
+
+}  // namespace
+
 void GgmlModel::zero_recurrent_state() {
     for (const auto& kv : m_impl->out.externals) {
-        if (kv.first.rfind("cache_r_", 0) == 0 || kv.first.rfind("cache_s_", 0) == 0 || m_impl->out.state_names.count(kv.first)) {
+        if (is_recurrent_state(kv.first, m_impl->out.state_names)) {
             ggml_backend_tensor_memset(kv.second, 0, 0, ggml_nbytes(kv.second));
         }
     }
+}
+
+// externals is a std::map, so tensors are serialized in name order.
+void GgmlModel::save_recurrent_state(std::vector<uint8_t>& dst) const {
+    dst.clear();
+    for (const auto& kv : m_impl->out.externals) {
+        if (is_recurrent_state(kv.first, m_impl->out.state_names)) {
+            const size_t offset = dst.size();
+            dst.resize(offset + ggml_nbytes(kv.second));
+            ggml_backend_tensor_get(kv.second, dst.data() + offset, 0, ggml_nbytes(kv.second));
+        }
+    }
+}
+
+void GgmlModel::load_recurrent_state(const std::vector<uint8_t>& src) {
+    size_t offset = 0;
+    for (const auto& kv : m_impl->out.externals) {
+        if (is_recurrent_state(kv.first, m_impl->out.state_names)) {
+            const size_t n = ggml_nbytes(kv.second);
+            OPENVINO_ASSERT(offset + n <= src.size(), "[GGML] saved recurrent state is too small");
+            ggml_backend_tensor_set(kv.second, src.data() + offset, 0, n);
+            offset += n;
+        }
+    }
+    OPENVINO_ASSERT(offset == src.size(), "[GGML] saved recurrent state size mismatch");
 }
 
 size_t GgmlModel::zero_caches(const std::string& prefix) {

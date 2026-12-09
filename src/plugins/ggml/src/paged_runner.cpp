@@ -17,25 +17,16 @@ namespace {
 
 constexpr uint16_t FP16_NEG_INF = 0xFC00;
 
-// The input recipe kinds the paged decoder fills. No recurrent state and no n-gram embeddings:
-// both need per-sequence host state the paged path does not keep.
+// The input recipe kinds the paged decoder fills. No n-gram embeddings: they need per-sequence
+// token history the paged path does not keep.
 const std::set<InputKind> PAGED_INPUTS{InputKind::TokenIds,
                                        InputKind::Zeros,
+                                       InputKind::RecurrentStateCopy,
                                        InputKind::Positions,
                                        InputKind::KvIdx,
                                        InputKind::OutIds,
                                        InputKind::CausalMask,
                                        InputKind::AttnTempScale};
-
-// Rejects a model with recurrent state before any bucket graph is built over it: the paged path
-// keeps no per-sequence state rows, so every sequence would share (and corrupt) one.
-std::shared_ptr<GgmlModel> without_recurrent_state(std::shared_ptr<GgmlModel> model) {
-    OPENVINO_ASSERT(!model->has_recurrent_state(),
-                    "[GGML] GGML_PAGED=YES does not support models with recurrent state yet (",
-                    model->producer().summary(),
-                    "): compile without GGML_PAGED to use the stateful decoder");
-    return model;
-}
 
 template <typename T>
 const T* data_of(const TensorMap& inputs, const char* name) {
@@ -45,7 +36,7 @@ const T* data_of(const TensorMap& inputs, const char* name) {
 }  // namespace
 
 PagedDecoderRunner::PagedDecoderRunner(std::shared_ptr<GgmlModel> model, const RunnerConfig& config)
-    : m_graphs(without_recurrent_state(std::move(model)), config, "PagedDecoderRunner", PAGED_INPUTS) {
+    : m_graphs(std::move(model), config, "PagedDecoderRunner", PAGED_INPUTS) {
     m_vocab = m_graphs.main().logits_size();
     for (const auto& g : m_graphs.graphs()) {
         OPENVINO_ASSERT(g.model->output_size() == g.tokens * m_vocab,
@@ -65,6 +56,18 @@ PagedDecoderRunner::PagedDecoderRunner(std::shared_ptr<GgmlModel> model, const R
                             " is ",
                             in.type);
         }
+    }
+    // Recurrent models never pad a graph, so tail tokens and decode need a 1-token graph.
+    m_recurrent = m_graphs.main().has_recurrent_state();
+    if (m_recurrent) {
+        const bool has_full_single =
+            std::any_of(m_graphs.graphs().begin(), m_graphs.graphs().end(), [&](const auto& g) {
+                return g.tokens == 1 && g.n_kv == m_graphs.max_n_kv();
+            });
+        OPENVINO_ASSERT(has_full_single,
+                        "[GGML] paged recurrent models require a 1-token graph covering the full context (",
+                        m_graphs.max_n_kv(),
+                        " slots) for tail tokens and decode");
     }
 }
 
@@ -120,10 +123,49 @@ void PagedDecoderRunner::sync_forked_blocks(const ov::SoPtr<ov::ITensor>& key_ca
         std::memcpy(&tag, bytes + b * BLOCK_SIZE, sizeof(tag));
         const uint32_t own = static_cast<uint32_t>(b) + 1;
         if (tag != 0 && tag != own) {
+            OPENVINO_ASSERT(!m_recurrent,
+                            "[GGML] GGML_PAGED=YES does not support copy-on-write block forking (beam search, "
+                            "parallel sampling, prefix sharing) for models with recurrent state (block ",
+                            b,
+                            " tagged ",
+                            tag,
+                            ", ",
+                            n_alloc,
+                            " blocks allocated)");
             m_graphs.main().copy_cache_slots(tag * BLOCK_SIZE, (b + 1) * BLOCK_SIZE, BLOCK_SIZE);
         }
         std::memcpy(bytes + b * BLOCK_SIZE, &own, sizeof(own));
     }
+}
+
+void PagedDecoderRunner::activate_sequence(int32_t block0, int32_t past_len) {
+    auto& model = m_graphs.main();  // bucket graphs share its recurrent state tensors
+    if (past_len > 0) {
+        auto it = m_seq_states.find(block0);
+        OPENVINO_ASSERT(it != m_seq_states.end() && it->second.next_pos == static_cast<size_t>(past_len),
+                        "[GGML] GGML_PAGED=YES with recurrent state needs each sequence to continue from where it "
+                        "stopped (no prefix caching, preemption or rewind): sequence at KV block ",
+                        block0,
+                        " has past_lens ",
+                        past_len,
+                        ", expected ",
+                        it == m_seq_states.end() ? 0 : it->second.next_pos);
+        if (m_active_block0 == block0) {
+            return;
+        }
+    }
+    if (m_active_block0 != -1 && m_active_block0 != block0) {
+        model.save_recurrent_state(m_seq_states[m_active_block0].data);
+    }
+    if (past_len == 0) {
+        model.zero_recurrent_state();
+        m_seq_states[block0] = {};
+    } else {
+        auto& state = m_seq_states.at(block0);
+        model.load_recurrent_state(state.data);
+        state.data = {};  // live on the device now
+    }
+    m_active_block0 = block0;
 }
 
 void PagedDecoderRunner::forward(const std::vector<Row>& rows,
@@ -133,6 +175,12 @@ void PagedDecoderRunner::forward(const std::vector<Row>& rows,
     auto& model = graph.model;
     const size_t bucket = graph.tokens;
     const size_t n = rows.size();
+    OPENVINO_ASSERT(!m_recurrent || n == bucket,
+                    "[GGML] padding rows (",
+                    n,
+                    "/",
+                    bucket,
+                    ") must not enter recurrent state");
     std::vector<int32_t> tok(bucket, 0), row_pos(n);
     std::vector<int64_t> slot(bucket, 0);
     for (size_t i = 0; i < bucket; i++) {
@@ -148,7 +196,9 @@ void PagedDecoderRunner::forward(const std::vector<Row>& rows,
         case InputKind::TokenIds:
             model->write_input(in.name, tok.data(), tok.size() * sizeof(int32_t));
             break;
-        case InputKind::Zeros: {
+        case InputKind::Zeros:
+        case InputKind::RecurrentStateCopy: {
+            // One sequence per pass, so it owns recurrent-state row 0.
             const std::vector<uint8_t> zeros(model->input_nbytes(in.name), 0);
             model->write_input(in.name, zeros.data(), zeros.size());
             break;
@@ -277,23 +327,57 @@ void PagedDecoderRunner::infer(const TensorMap& inputs, const TensorMap& outputs
     // Pack rows into graphs; a later row of the same sequence sees an earlier one's K/V because
     // each graph writes its rows' K/V before attending.
     size_t done = 0;
-    while (done < n_tokens) {
-        // The window must hold every block the chunk's rows write or attend to.
-        const auto& graph = m_graphs.pick(n_tokens - done, [&](size_t chunk) {
-            size_t top = 0;
-            for (size_t t = done; t < done + chunk; t++) {
-                const auto& table = tables[all[t].seq];
-                const size_t last_block = all[t].seq_index / BLOCK_SIZE;
-                for (size_t k = 0; k <= last_block; k++) {
-                    top = std::max(top, static_cast<size_t>(table[k]) + 2);
-                }
+    const auto run_until = [&](size_t end, bool exact_only) {
+        while (done < end) {
+            // The window must hold every block the chunk's rows write or attend to.
+            const auto& graph = m_graphs.pick(
+                end - done,
+                [&](size_t chunk) {
+                    size_t top = 0;
+                    for (size_t t = done; t < done + chunk; t++) {
+                        const auto& table = tables[all[t].seq];
+                        const size_t last_block = all[t].seq_index / BLOCK_SIZE;
+                        for (size_t k = 0; k <= last_block; k++) {
+                            top = std::max(top, static_cast<size_t>(table[k]) + 2);
+                        }
+                    }
+                    return top * BLOCK_SIZE;
+                },
+                exact_only);
+            const size_t chunk = std::min(end - done, graph.tokens);
+            std::vector<Row> rows(all.begin() + done, all.begin() + done + chunk);
+            forward(rows, graph, tables, static_cast<float*>(logits->data()));
+            if (m_recurrent) {
+                m_seq_states.at(m_active_block0).next_pos += chunk;
             }
-            return top * BLOCK_SIZE;
-        });
-        const size_t chunk = std::min(n_tokens - done, graph.tokens);
-        std::vector<Row> rows(all.begin() + done, all.begin() + done + chunk);
-        forward(rows, graph, tables, static_cast<float*>(logits->data()));
-        done += chunk;
+            done += chunk;
+        }
+    };
+    if (!m_recurrent) {
+        run_until(n_tokens, false);
+        return;
+    }
+    // Recurrent state folds every row of a pass into one sequence, so each sequence runs alone,
+    // with its own state swapped in, and never with padding rows.
+    // Validate every sequence before any of them changes device state.
+    std::set<int32_t> step_block0s;
+    for (size_t s = 0; s < n_seqs; s++) {
+        if (begins[s] == begins[s + 1]) {
+            continue;
+        }
+        const int32_t block0 = tables[s].at(0);
+        OPENVINO_ASSERT(step_block0s.insert(block0).second,
+                        "[GGML] GGML_PAGED=YES does not support sequences sharing KV block ",
+                        block0,
+                        " (prefix sharing) for models with recurrent state");
+        OPENVINO_ASSERT(past_lens[s] >= 0, "[GGML] negative past_lens ", past_lens[s]);
+    }
+    for (size_t s = 0; s < n_seqs; s++) {
+        if (begins[s] == begins[s + 1]) {
+            continue;
+        }
+        activate_sequence(tables[s][0], past_lens[s]);
+        run_until(static_cast<size_t>(begins[s + 1]), true);
     }
 }
 
