@@ -9,6 +9,7 @@ Translates NNCF's layout to quantization.py's "nncf" parameters at load time; co
 `quantization_config`, since vLLM fixes each layer's parameters before reading any weight.
 """
 
+import dataclasses
 import logging
 from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any
@@ -85,7 +86,9 @@ def _define_loader() -> type[Any]:
             mapper = getattr(model, "hf_to_vllm_mapper", None)
             if mapper is None:
                 return module
-            mapped = mapper.get_unstacked_mapper().apply_list([module])
+            # What get_unstacked_mapper() did; vLLM 0.34 dropped it, and its get_rename_mapper()
+            # also drops the None (skip) maps this needs.
+            mapped = dataclasses.replace(mapper, orig_to_new_stacked={}).apply_list([module])
             return mapped[0] if mapped else None
 
         def _target_is_quantized(self, model: "torch.nn.Module", params: "dict[str, torch.nn.Parameter]",
