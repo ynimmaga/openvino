@@ -20,6 +20,9 @@ logger = logging.getLogger(__name__)
 # One id per compiled model for execute.py's caches; id()-based keys can be recycled after GC.
 _next_model_id: Iterator[int] = itertools.count()
 
+# Patches that failed to apply; an OV run then raises instead of compiling without OV's options.
+_PATCH_ERRORS: list[str] = []
+
 
 def _ov_active(self: Any) -> bool:
     """True if `self.vllm_config.compilation_config` requests the OV backend."""
@@ -51,7 +54,7 @@ def _find_lm_head(model: "torch.nn.Module") -> "torch.nn.Module | None":
 def _install_ov_lm_head(model: "torch.nn.Module") -> None:
     """(Re)build `lm_head.cpu_linear` from the current weight: oneDNN by default, OV with OV_LM_HEAD=1."""
     try:
-        import vllm._custom_ops as _ops
+        import vllm._cpu_ops as _ops
         from vllm.model_executor.layers.utils import dispatch_cpu_unquantized_gemm
         from openvino.frontend.pytorch.torchdynamo.vllm.lm_head import build_ov_lm_head
         lm_head = _find_lm_head(model)
@@ -178,7 +181,7 @@ def _rebuild_ov_model(runner: Any, model: "torch.nn.Module") -> None:
         import torch
         from openvino.frontend.pytorch.torchdynamo import execute
         execute.clear_caches()
-        # Dynamo's cached frames hold the old OV graphs; the sampler recompiles on first use.
+        # Dynamo's cached frames hold the old OV graphs.
         torch._dynamo.reset()
         options = dict(model._ov_compile_options, model_id=next(_next_model_id))
         _compile_ov_forward(model, options)
@@ -188,10 +191,27 @@ def _rebuild_ov_model(runner: Any, model: "torch.nn.Module") -> None:
         runner.warming_up_model()
 
 
+def _patch_stock_compile() -> None:
+    """Skip MRV2's own model.compile(backend="openvino") for OV runs; patched_load_model compiles with OV's options."""
+    import vllm.v1.worker.gpu.model_runner as _mr
+    if getattr(_mr, "_ov_plugin_compile_patched", False):
+        return
+    _orig = _mr.compile_model_with_stock_torch
+
+    def _patched(model: "torch.nn.Module", vllm_config: Any) -> None:
+        if not _ov_requested(vllm_config):
+            _orig(model, vllm_config)
+
+    _mr.compile_model_with_stock_torch = _patched
+    _mr._ov_plugin_compile_patched = True
+
+
 def _patch_cpu_model_runner() -> None:
     try:
-        from vllm.v1.worker.cpu_model_runner import CPUModelRunner
-    except Exception:
+        from vllm.v1.worker.cpu.model_runner import CPUModelRunner
+        _patch_stock_compile()
+    except Exception as _e:
+        _PATCH_ERRORS.append(f"CPUModelRunner.load_model: {_e!r}")
         return
 
     if getattr(CPUModelRunner, "_ov_plugin_patched", False):
@@ -199,23 +219,23 @@ def _patch_cpu_model_runner() -> None:
 
     _orig_load_model = CPUModelRunner.load_model
 
-    def patched_load_model(self: Any, load_dummy_weights: bool = False) -> None:
+    def patched_load_model(self: Any, load_dummy_weights: bool = False, *args: Any, **kwargs: Any) -> None:
         # vLLM's FC layers read _supports_onednn at load; restore it for a later non-OV model.
         is_ov = _ov_active(self)
         if not is_ov:
             try:
-                import vllm._custom_ops as _ops
+                import vllm._cpu_ops as _ops
                 if getattr(_ops, "_ov_plugin_onednn_disabled", False):
                     _ops._supports_onednn = getattr(_ops, "_ov_plugin_onednn_saved", True)
                     _ops._ov_plugin_onednn_disabled = False
                     logger.debug("[OV plugin] _supports_onednn restored (backend != openvino)")
             except Exception as _e:
                 logger.debug("[OV plugin] _supports_onednn restore skipped: %s", _e)
-            _orig_load_model(self, load_dummy_weights)
+            _orig_load_model(self, load_dummy_weights, *args, **kwargs)
             return
 
         try:
-            import vllm._custom_ops as _ops
+            import vllm._cpu_ops as _ops
             if not getattr(_ops, "_ov_plugin_onednn_disabled", False):
                 _ops._ov_plugin_onednn_saved = getattr(_ops, "_supports_onednn", True)
                 _ops._supports_onednn = False
@@ -228,7 +248,7 @@ def _patch_cpu_model_runner() -> None:
         _warn_if_unpinned()
         # vLLM picks each Linear's CPU kernel while loading weights.
         with _sgl_kernel_disabled():
-            _orig_load_model(self, load_dummy_weights)
+            _orig_load_model(self, load_dummy_weights, *args, **kwargs)
 
         options: dict[str, Any] = {"aot_autograd": True, "vllm": True, "model_id": next(_next_model_id)}
         # The dtype vLLM built the model with, for the frontend decoder.
@@ -248,13 +268,6 @@ def _patch_cpu_model_runner() -> None:
             except Exception as _e:
                 logger.debug(
                     "[OV plugin] kv_cache_update suppression skipped: %s", _e)
-
-        # Here, not in register(), so eager/inductor workers keep vLLM's sampler.
-        try:
-            from openvino.frontend.pytorch.torchdynamo.vllm import sampler as _vs
-            _vs.install()
-        except Exception as _e:
-            logger.debug("[OV plugin] sampler install skipped: %s", _e)
 
         try:
             import openvino.torch  # registers the backend
@@ -290,8 +303,9 @@ def _patch_cpu_model_runner() -> None:
 def _patch_reload_weights() -> None:
     """Rebuild the OV model and lm_head after CPUModelRunner.reload_weights."""
     try:
-        from vllm.v1.worker.cpu_model_runner import CPUModelRunner
-    except Exception:
+        from vllm.v1.worker.cpu.model_runner import CPUModelRunner
+    except Exception as _e:
+        _PATCH_ERRORS.append(f"CPUModelRunner.reload_weights: {_e!r}")
         return
 
     if getattr(CPUModelRunner, "_ov_plugin_reload_patched", False):
@@ -313,7 +327,8 @@ def _patch_worker_update_weights() -> None:
     """Rebuild the OV model and lm_head at CPUWorker.finish_weight_update, once per RLHF sync, not per chunk."""
     try:
         from vllm.v1.worker.cpu_worker import CPUWorker
-    except Exception:
+    except Exception as _e:
+        _PATCH_ERRORS.append(f"CPUWorker.finish_weight_update: {_e!r}")
         return
 
     if getattr(CPUWorker, "_ov_plugin_update_patched", False):
@@ -425,6 +440,10 @@ def _patch_kv_cache_default() -> None:
 
     def _patched(cls: Any, vllm_config: Any) -> None:
         _orig(cls, vllm_config)
+        if _PATCH_ERRORS and _ov_requested(vllm_config):
+            raise RuntimeError(
+                "OpenVINO vLLM backend: this vLLM version is not supported, the plugin could not hook "
+                f"{'; '.join(_PATCH_ERRORS)}")
         cache_config = getattr(vllm_config, "cache_config", None)
         if (cache_config is None or cache_config.kv_cache_memory_bytes is not None
                 or not _ov_requested(vllm_config)):
@@ -482,37 +501,26 @@ def _patch_lazy_kv_cache() -> None:
         return
     try:
         import torch
-        from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+        import vllm.v1.worker.gpu.model_runner as _mr
     except Exception as _e:
         logger.debug("[OV plugin] lazy KV patch skipped: %s", _e)
         return
 
-    if getattr(GPUModelRunner, "_ov_plugin_lazy_kv_patched", False):
+    if getattr(_mr, "_ov_plugin_lazy_kv_patched", False):
         return
 
-    _orig_alloc = GPUModelRunner._allocate_kv_cache_tensors
+    _orig_init = _mr.init_kv_cache
 
-    def _patched_alloc(self: Any, *args: Any, **kwargs: Any) -> Any:
-        if not _ov_active(self):
-            return _orig_alloc(self, *args, **kwargs)
-        # Only for the duration of this call.
-        real_zeros = torch.zeros
+    def _patched_init(*args: Any, **kwargs: Any) -> Any:
+        # vllm_config is init_kv_cache's fifth positional argument.
+        vllm_config = kwargs.get("vllm_config", args[4] if len(args) > 4 else None)
+        if _ov_requested(vllm_config) and kwargs.get("allocate") is None:
+            kwargs["allocate"] = lambda nbytes: (torch.empty if nbytes >= _LAZY_KV_MIN_BYTES else torch.zeros)(
+                nbytes, dtype=torch.int8)
+        return _orig_init(*args, **kwargs)
 
-        def _maybe_lazy_zeros(*a: Any, **kw: Any) -> "torch.Tensor":
-            size = a[0] if a else kw.get("size")
-            nbytes = size if isinstance(size, int) else None
-            if nbytes is not None and nbytes >= _LAZY_KV_MIN_BYTES:
-                return torch.empty(*a, **kw)
-            return real_zeros(*a, **kw)
-
-        torch.zeros = _maybe_lazy_zeros
-        try:
-            return _orig_alloc(self, *args, **kwargs)
-        finally:
-            torch.zeros = real_zeros
-
-    GPUModelRunner._allocate_kv_cache_tensors = _patched_alloc
-    GPUModelRunner._ov_plugin_lazy_kv_patched = True
+    _mr.init_kv_cache = _patched_init
+    _mr._ov_plugin_lazy_kv_patched = True
     logger.info("[OV plugin] KV cache pool allocated lazily (OV_LAZY_KVCACHE=1)")
 
 
