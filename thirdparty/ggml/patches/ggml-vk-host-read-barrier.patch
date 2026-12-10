@@ -1,0 +1,46 @@
+diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
+index a04a6b2..b96a91c 100644
+--- a/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -3727,6 +3727,17 @@ static void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subct
+     );
+ }
+ 
++// Makes a transfer write visible to a host read after the fence wait; a fence alone only covers
++// device accesses (Vulkan spec, Fences). Needed before the CPU reads a buffer copyBuffer wrote.
++static void ggml_vk_host_read_barrier(vk_context& subctx) {
++    subctx->s->buffer->buf.pipelineBarrier(
++        vk::PipelineStageFlagBits::eTransfer,
++        vk::PipelineStageFlagBits::eHost,
++        {},
++        { { vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eHostRead } },
++        {}, {});
++}
++
+ static void ggml_vk_reset_event(vk_context& ctx, vk::Event& event) {
+     VK_LOG_DEBUG("ggml_vk_set_event()");
+ 
+@@ -8662,6 +8673,7 @@ static bool ggml_vk_buffer_read_2d_async(vk_context subctx, vk_buffer& src, size
+         // Memory is pinned, use as staging buffer
+         ggml_vk_sync_buffers(nullptr, subctx);
+         subctx->s->buffer->buf.copyBuffer(src->buffer, buf->buffer, slices);
++        ggml_vk_host_read_barrier(subctx);
+ 
+         return true;
+     }
+@@ -8694,6 +8706,7 @@ static bool ggml_vk_buffer_read_2d_async(vk_context subctx, vk_buffer& src, size
+ 
+     ggml_vk_sync_buffers(nullptr, subctx);
+     subctx->s->buffer->buf.copyBuffer(src->buffer, staging_buffer->buffer, staging_slices);
++    ggml_vk_host_read_barrier(subctx);
+ 
+     if (width == dpitch) {
+         deferred_memcpy(dst, staging_buffer->ptr, staging_size, &subctx->out_memcpys);
+@@ -16755,6 +16768,7 @@ static void ggml_backend_vk_get_tensor_2d_async(ggml_backend_t backend, const gg
+         }
+ 
+         compute_ctx->s->buffer->buf.copyBuffer(buf->buffer, ctx->sync_staging->buffer, slices);
++        ggml_vk_host_read_barrier(compute_ctx);
+ 
+         if (size == stride_data) {
+             deferred_memcpy(data, ctx->sync_staging->ptr, staging_size, &compute_ctx->out_memcpys);
