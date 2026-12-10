@@ -98,10 +98,13 @@ def _define_classes() -> tuple[type[Any], type[Any], type[Any]]:
     from vllm.model_executor.utils import set_weight_attrs
 
     # Resolved here, not in the traced forward: a caught ImportError there makes dynamo break the graph.
-    try:  # vLLM > 0.26 moved it (vllm#50133); 0.26 has the module but not the function.
-        from vllm.model_executor.layers.fused_moe.experts.cpu_moe import select_experts
+    try:  # vLLM 0.34 moved it to the CPU router.
+        from vllm.model_executor.layers.fused_moe.router.cpu_router import select_experts
     except ImportError:
-        from vllm.model_executor.layers.fused_moe.cpu_fused_moe import select_experts
+        try:  # vLLM > 0.26 moved it (vllm#50133); 0.26 has the module but not the function.
+            from vllm.model_executor.layers.fused_moe.experts.cpu_moe import select_experts
+        except ImportError:
+            from vllm.model_executor.layers.fused_moe.cpu_fused_moe import select_experts
 
     @register_quantization_config("nncf")
     class NNCFConfig(QuantizationConfig):
