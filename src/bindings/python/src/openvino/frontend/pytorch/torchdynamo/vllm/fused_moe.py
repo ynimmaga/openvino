@@ -104,6 +104,7 @@ def moe_tiled(tokens: "torch.Tensor", w1: "torch.Tensor", w3: "torch.Tensor", w2
 
 
 def _activation(gate: "torch.Tensor", act: str) -> "torch.Tensor":
+    """The expert MLP's gate activation: SiLU, or exact/tanh GELU."""
     from torch.nn import functional
     if act == "silu":
         return functional.silu(gate)

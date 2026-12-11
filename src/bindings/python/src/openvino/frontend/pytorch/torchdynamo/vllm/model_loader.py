@@ -76,7 +76,10 @@ def _keep_int4_embeddings() -> bool:
 def _attach_int4_embeddings(model: "torch.nn.Module", pending: "dict[str, tuple[Any, Any, Any]]") -> set[str]:
     """Hand each packed int4 table to the embedding of its shape; return the dense weights left unloaded.
 
-    Matched by shape, not name, since vLLM renames checkpoint weights (Gemma-4 drops `language_model.`)."""
+    Matched by shape, not name, since vLLM renames checkpoint weights (Gemma-4 drops `language_model.`).
+    vLLM pads the vocab to a multiple of 64; the table is padded to match with zero rows, never looked up.
+    """
+    import torch.nn.functional as F
     from vllm.model_executor.layers.vocab_parallel_embedding import (
         ParallelLMHead, VocabParallelEmbedding)
 
@@ -85,16 +88,20 @@ def _attach_int4_embeddings(model: "torch.nn.Module", pending: "dict[str, tuple[
         if not isinstance(module, VocabParallelEmbedding) or isinstance(module, ParallelLMHead):
             continue
         vocab, hidden = module.weight.shape
+        rows = getattr(module, "org_vocab_size", vocab)
         for name, (stored, scale, zero_point) in list(pending.items()):
-            if scale.shape[0] != vocab or stored.numel() * 2 != vocab * hidden:
+            if scale.shape[0] != rows or rows > vocab or stored.numel() * 2 != rows * hidden:
                 continue
             if getattr(module, "tp_size", 1) > 1:
                 raise ValueError(f"[OV plugin] {LOAD_FORMAT}: int4 embedding {name} "
                                  "needs tensor parallel size 1; set OV_INT4_EMBEDDING=0")
             groups = scale.shape[1]
+            pad = vocab - rows
+            # A zero scale dequantizes to exactly 0, sym or asym, as vLLM's dense padding rows are.
             module._ov_nncf_int4 = (
-                stored.reshape(vocab, hidden // 2), scale,
-                None if zero_point is None else zero_point.reshape(vocab, groups // 2))
+                F.pad(stored.reshape(rows, hidden // 2), (0, 0, 0, pad)),
+                F.pad(scale, (0, 0, 0, 0, 0, pad)),
+                None if zero_point is None else F.pad(zero_point.reshape(rows, groups // 2), (0, 0, 0, pad)))
             unloaded.add(f"{module_name}.weight")
             del pending[name]
     if pending:
@@ -269,7 +276,7 @@ def _define_loader() -> type[Any]:
                     else:
                         if scale.dim() == 2 and name.endswith(_LM_HEAD_SOURCES):
                             # Per-row int8 kept so lm_head and the embedding stay compressed; read by
-                            # _install_compressed_embeddings, dropped by _install_ov_lm_head.
+                            # embedding.install_compressed_embeddings, dropped by _install_ov_lm_head.
                             model._ov_nncf_int8_weights[name] = (stored, scale, zp)
                         yield name, _dequantize(stored, scale, zp, out_dtype)
 

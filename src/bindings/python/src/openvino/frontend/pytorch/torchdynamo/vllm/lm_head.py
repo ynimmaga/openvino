@@ -51,7 +51,8 @@ def _copy_into(ov_tensor: "Tensor", tensor: "torch.Tensor") -> None:
 def _int8_weight(int8: "tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]", et: "Type") -> "Node":
     """Dense-shaped [V, H] lm_head weight from NNCF per-row int8, as a graph.
 
-    u8 Constant -> Convert -> Subtract -> Multiply is the compressed-FC pattern, so it stays int8 on device."""
+    u8 Constant -> Convert -> Subtract -> Multiply is the compressed-FC pattern, so it stays int8 on device.
+    """
     import openvino.opset13 as op
 
     stored, scale, zero_point = int8
@@ -59,7 +60,7 @@ def _int8_weight(int8: "tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]",
     if zero_point is not None:
         weight = op.subtract(
             weight, op.convert(op.constant(zero_point.contiguous().numpy()), et))
-    scale = op.constant(scale.contiguous().numpy())
+    scale = op.constant(scale.float().contiguous().numpy())
     if scale.get_element_type() != et:
         scale = op.convert(scale, et)
     return op.multiply(weight, scale)
@@ -79,7 +80,8 @@ def _u4_constant(packed: "torch.Tensor", shape: "list[int]") -> "Node":
 def _int4_weight(int4: "tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]", et: "Type") -> "Node":
     """Dense-shaped [V, H] lm_head weight from a tied NNCF grouped int4 table, as a graph.
 
-    `int4` is (stored [V, H/2] packed, scale [V, groups, 1], zero_point [V, groups/2] packed or None)."""
+    `int4` is (stored [V, H/2] packed, scale [V, groups, 1], zero_point [V, groups/2] packed or None).
+    """
     import numpy as np
     import openvino.opset13 as op
     import torch
@@ -128,19 +130,19 @@ def build_ov_lm_head(
 
     vocab_size, hidden_size = weight.shape
     if int4 is not None:
-        w = _int4_weight(int4, io_et)
+        matrix = _int4_weight(int4, io_et)
     elif int8 is not None:
-        w = _int8_weight(int8, io_et)
+        matrix = _int8_weight(int8, io_et)
     else:
         wt = ov.Tensor(et, [vocab_size, hidden_size])
         _copy_into(wt, weight)
-        w = op.constant(wt)
+        matrix = op.constant(wt)
         if io_et != et:
-            w = op.convert(w, io_et)
+            matrix = op.convert(matrix, io_et)
 
     # transpose_b: vLLM stores lm_head as [vocab, hidden], and this avoids copying it.
     param = op.parameter([-1, hidden_size], io_et, name="x")
-    model = ov.Model([op.result(op.matmul(param, w, False, True))],
+    model = ov.Model([op.result(op.matmul(param, matrix, False, True))],
                      [param], "ov_lm_head")
 
     # The model's own dtype, not the preset's bf16 substitute, which would flip greedy argmax on near-ties.

@@ -434,6 +434,7 @@ beam search, speculative decoding, prefix caching, custom logits processors).
 | `paged_attention.py` | Custom `torch.ops.ov_ext.paged_attention` op + FX rewrite that converts vLLM's `auto_functionalized_v2(unified_attention_with_output, ...)` HOP nodes into it, so the OV pytorch frontend translates the call to `PagedAttentionExtension`. |
 | `side_channel.py` | At infer time, binds the `__pa__<layer>__<field>` Parameters (KV cache, block tables, past_lens, ...) from `vllm.forward_context.get_forward_context()`. |
 | `lm_head.py` | Optional OV-compiled `lm_head`, gated on `OV_LM_HEAD`. |
+| `embedding.py` | Input-embedding lookup from the checkpoint's NNCF int4/int8 table, gated on `OV_INT4_EMBEDDING` / `OV_INT8_EMBEDDING`. |
 | `preset.py` | `options["vllm"] = True` mega-preset that expands into per-flag defaults plus OV CPU-config defaults. |
 | `compile_hooks.py` / `runtime_hooks.py` | Helpers called from the generic `torchdynamo/compile.py` and `torchdynamo/execute.py` so the standalone `torch.compile(backend="openvino")` path stays free of vLLM-specific code. |
 | `scripts/bench_run.py` | Manual A/B: runs the same prompt through vLLM eager and vLLM+OV, compares output text and reports steady-state throughput. |
