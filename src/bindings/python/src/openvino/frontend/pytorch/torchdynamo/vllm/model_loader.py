@@ -156,6 +156,9 @@ def _define_loader() -> type[Any]:
             vllm_module = self._to_vllm(model, module)
             if vllm_module is None:
                 return False
+            if f"{vllm_module}.qweight" in params:
+                # Built unfused, e.g. the standalone q_proj of a KV-shared layer (vLLM >= 0.34).
+                return True
             parent, _, leaf = vllm_module.rpartition(".")
             mapping = getattr(model, "packed_modules_mapping", {})
             for fused, sources in mapping.items():
@@ -201,43 +204,6 @@ def _define_loader() -> type[Any]:
                 for projection, rows in projections:
                     for field, tensor in fields.items():
                         yield f"{parent}.{expert}.{projection}.{field}", tensor[expert, rows]
-
-        def _kv_shared_zeros(self, model: "torch.nn.Module", params: "dict[str, torch.nn.Parameter]",
-                             seen: set[str], out_dtype: "torch.dtype") -> "Iterator[tuple[str, torch.Tensor]]":
-            """Zeros for the k/v/k_norm vLLM builds on a KV-shared layer (HF has none); computed, then discarded.
-
-            Zeros rather than empty memory, so a missed KV-sharing substitution writes zeros, not NaN, to the cache.
-            """
-            import torch
-
-            modules = dict(model.named_modules())
-            for name in sorted(seen):
-                if not name.endswith(".q_proj.weight"):
-                    continue
-                base = name.removesuffix(".q_proj.weight")
-                wanted = [f"{base}.{p}.weight" for p in ("k_proj", "v_proj", "k_norm")]
-                missing = [w for w in wanted if w not in seen]
-                if not missing:
-                    continue
-                vllm_base = self._to_vllm(model, f"{base}.q_proj")
-                attn = modules.get(vllm_base.rpartition(".")[0]) if vllm_base else None
-                if not getattr(attn, "is_kv_shared_layer", False):
-                    # Not ours to fill (e.g. MLA); a real gap still fails the missing-weights check.
-                    continue
-                assert attn is not None
-                qkv = attn.qkv_proj
-                if self._target_is_quantized(model, params, f"{base}.k_proj"):
-                    raise ValueError(
-                        f"[OV plugin] {LOAD_FORMAT}: {base}.qkv_proj was built "
-                        "int4 but its k/v are absent; drop the KV-shared "
-                        "k_proj/v_proj from quantized_modules")
-                # Unsharded: the qkv weight_loader takes this rank's slice.
-                kv_shape = (qkv.total_num_kv_heads * qkv.head_size, qkv.input_size)
-                for weight_name in missing:
-                    if ".k_norm." in weight_name:
-                        yield weight_name, torch.zeros_like(attn.k_norm.weight)
-                    else:
-                        yield weight_name, torch.zeros(kv_shape, dtype=out_dtype)
 
         @staticmethod
         @contextlib.contextmanager
