@@ -68,6 +68,10 @@ RunnerConfig RunnerConfig::parse(const ov::AnyMap& properties) {
         const auto v = it->second.as<std::string>();
         config.paged = v == "YES" || v == "TRUE" || v == "true" || v == "1";
     }
+    if (auto it = properties.find("GGML_ALL_LOGITS"); it != properties.end()) {
+        const auto v = it->second.as<std::string>();
+        config.all_logits = v == "YES" || v == "TRUE" || v == "true" || v == "1";
+    }
     if (auto it = properties.find("GGML_CROSS"); it != properties.end()) {
         config.cross = it->second.as<std::string>();
     }
