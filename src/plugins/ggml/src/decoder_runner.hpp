@@ -49,6 +49,9 @@ private:
     // runner keeps the sequence's token ids.
     bool m_ple = false;
     std::vector<int64_t> m_history;  // the sequence's token ids so far (n-gram contexts)
+    // GGML_ALL_LOGITS: infer() returns logits for every new row (graphs dumped with ALL_LOGITS=1).
+    bool m_all_logits = false;
+    std::vector<float> m_row_logits;  // scratch for a padded chunk's full output
     ov::SoPtr<ov::IVariableState> m_state;
 };
 

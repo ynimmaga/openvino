@@ -48,7 +48,22 @@ DecoderRunner::DecoderRunner(std::shared_ptr<GgmlModel> model, const RunnerConfi
         m_hidden = static_cast<size_t>(embd->hidden);
     }
     m_ple = plan.has(InputKind::NgramPleHash);
+    m_all_logits = config.all_logits;
     for (const auto& g : m_graphs.graphs()) {
+        if (m_all_logits) {
+            // A 1-token graph already outputs its only row, so the normal b1 graph qualifies.
+            OPENVINO_ASSERT(g.model->output_size() == g.tokens * m_vocab,
+                            "[GGML] GGML_ALL_LOGITS=YES requires graphs dumped with ALL_LOGITS=1 (graph has ",
+                            g.tokens,
+                            " tokens, output_size=",
+                            g.model->output_size(),
+                            ", expected ",
+                            g.tokens * m_vocab,
+                            ")");
+            if (const BoundInput* oi = g.plan.find(InputKind::OutIds)) {
+                OPENVINO_ASSERT(oi->size == g.tokens, "[GGML] GGML_ALL_LOGITS=YES requires out_ids size == n_tokens");
+            }
+        }
         OPENVINO_ASSERT(g.plan.has(InputKind::Embeddings) == m_embeds,
                         "[GGML] all decoder graphs must take the same input (token ids or embeddings)");
         OPENVINO_ASSERT(!m_embeds || (!g.plan.has(InputKind::TokenIds) && !g.plan.has(InputKind::NgramPleHash)),
@@ -62,7 +77,8 @@ DecoderRunner::DecoderRunner(std::shared_ptr<GgmlModel> model, const RunnerConfi
         }
     }
     // Padding rows of a partially filled graph write their K/V to the bottom slots, which every
-    // window contains; sequence index i lives in slot m_scratch_slots + i.
+    // window contains; sequence index i lives in slot m_scratch_slots + i (m_scratch_slots is
+    // 256-aligned, see below).
     m_recurrent = main.has_recurrent_state();
     if (m_recurrent) {
         bool has_full_single = false;
@@ -79,7 +95,19 @@ DecoderRunner::DecoderRunner(std::shared_ptr<GgmlModel> model, const RunnerConfi
     }
     // Recurrent models never pad a graph (exact_only=true), so they need no scratch KV slots.
     m_scratch_slots = m_recurrent ? 0 : m_graphs.max_tokens() - 1;
-    OPENVINO_ASSERT(m_scratch_slots < m_graphs.max_n_kv(), "[GGML] largest graph exceeds the context size");
+    // Start the sequence on a 256-slot boundary, as llama.cpp starts it at slot 0: flash attention
+    // walks the KV in fixed-width blocks, and an unaligned start changes which tokens share a block
+    // and with it the rounding (measured: Llama-3.2-1B / Qwen3-4B batch logits differ from
+    // llama.cpp at offset 63, match bit for bit at offset 0, 64 or 256).
+    constexpr size_t KV_ALIGN = 256;
+    m_scratch_slots = (m_scratch_slots + KV_ALIGN - 1) / KV_ALIGN * KV_ALIGN;
+    OPENVINO_ASSERT(m_scratch_slots < m_graphs.max_n_kv(),
+                    "[GGML] largest graph exceeds the context size: ",
+                    m_scratch_slots,
+                    " scratch slots (largest bucket - 1, rounded up to ",
+                    KV_ALIGN,
+                    ") leave no room in ",
+                    m_graphs.max_n_kv());
     m_state = {std::make_shared<SequenceState>("ggml_kv_cache", m_cached), nullptr};
 }
 
@@ -188,8 +216,17 @@ void DecoderRunner::forward(const Rows& rows, const GraphSet::Graph& graph) {
             break;
         }
         case InputKind::OutIds: {
-            const int32_t out_id = static_cast<int32_t>(chunk) - 1;
-            model->write_input(in.name, &out_id, sizeof(out_id));
+            if (m_all_logits) {
+                // Every row, padding included; infer() copies out only the first `chunk` rows.
+                std::vector<int32_t> out_ids(in.size);
+                for (size_t i = 0; i < out_ids.size(); i++) {
+                    out_ids[i] = static_cast<int32_t>(i);
+                }
+                model->write_input(in.name, out_ids.data(), out_ids.size() * sizeof(int32_t));
+            } else {
+                const int32_t out_id = static_cast<int32_t>(chunk) - 1;
+                model->write_input(in.name, &out_id, sizeof(out_id));
+            }
             break;
         }
         case InputKind::KvIdx:
@@ -313,6 +350,12 @@ void DecoderRunner::infer(const TensorMap& inputs, const TensorMap& outputs) {
         m_history.insert(m_history.end(), new_ids, new_ids + n_new);
     }
     const auto* mask_data = static_cast<const int64_t*>(mask->data());
+    auto& logits = outputs.at("logits");
+    float* logits_dst = nullptr;
+    if (m_all_logits) {
+        logits->set_shape({1, n_new, m_vocab});
+        logits_dst = static_cast<float*>(logits->data());
+    }
     size_t done = 0;
     while (done < n_new) {
         const size_t first = past + done;
@@ -335,14 +378,25 @@ void DecoderRunner::infer(const TensorMap& inputs, const TensorMap& outputs) {
             rows.tokens = static_cast<const int64_t*>(ids->data()) + done;
         }
         forward(rows, graph);
+        if (m_all_logits) {
+            if (chunk == graph.tokens) {
+                graph.model->read_output(logits_dst + done * m_vocab);
+            } else {
+                // Padded chunk: the graph outputs graph.tokens rows; keep the first `chunk`.
+                m_row_logits.resize(graph.model->output_size());
+                graph.model->read_output(m_row_logits.data());
+                std::memcpy(logits_dst + done * m_vocab, m_row_logits.data(), chunk * m_vocab * sizeof(float));
+            }
+        }
         done += chunk;
     }
     m_cached = total;
 
-    // Only the last row's logits are computed, as after GenAI's slice-before-matmul.
-    auto& logits = outputs.at("logits");
-    logits->set_shape({1, 1, m_vocab});
-    m_active->read_logits(static_cast<float*>(logits->data()));
+    if (!m_all_logits) {
+        // Only the last row's logits are computed, as after GenAI's slice-before-matmul.
+        logits->set_shape({1, 1, m_vocab});
+        m_active->read_logits(static_cast<float*>(logits->data()));
+    }
 }
 
 }  // namespace ggml_plugin
