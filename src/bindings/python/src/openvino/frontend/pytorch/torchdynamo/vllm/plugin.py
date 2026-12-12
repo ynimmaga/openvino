@@ -9,7 +9,8 @@ import contextlib
 import itertools
 import logging
 import os
-from collections.abc import Iterator
+import re
+from collections.abc import Callable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -43,6 +44,18 @@ def _ov_requested(vllm_config: Any) -> bool:
     return mode_name == "STOCK_TORCH_COMPILE" and backend == "openvino"
 
 
+# OV options a user may set in compilation_config.inductor_compile_config, its only free-form
+# dict; vLLM forwards it only to inductor, so the plugin reads it here.
+_USER_OPTION_KEYS = ("device", "config")
+
+
+def _ov_user_options(vllm_config: Any) -> dict[str, Any]:
+    """The `_USER_OPTION_KEYS` entries of `compilation_config.inductor_compile_config`."""
+    comp_cfg = getattr(vllm_config, "compilation_config", None)
+    user = getattr(comp_cfg, "inductor_compile_config", None) or {}
+    return {key: user[key] for key in _USER_OPTION_KEYS if key in user}
+
+
 def _find_lm_head(model: "torch.nn.Module") -> "torch.nn.Module | None":
     """The model's lm_head; multimodal wrappers (e.g. Gemma 4) keep it on their language model."""
     lm_head = getattr(model, "lm_head", None)
@@ -51,23 +64,52 @@ def _find_lm_head(model: "torch.nn.Module") -> "torch.nn.Module | None":
     return lm_head
 
 
+def _model_device(model: Any) -> str:
+    """The OV device the model's forward is compiled for."""
+    return str((getattr(model, "_ov_compile_options", None) or {}).get("device", "CPU"))
+
+
+def _int8_lm_head_source(model: Any, weight: "torch.Tensor") -> "tuple[Any, Any, Any] | None":
+    """The stashed int8 tensors `weight` was decompressed from, or None; pops the stash.
+
+    Matched on content, not name: a tied lm_head has no checkpoint entry of its own.
+    """
+    from openvino.frontend.pytorch.torchdynamo.vllm.embedding import match_int8
+
+    stash = getattr(model, "_ov_nncf_int8_weights", None) or {}
+    model._ov_nncf_int8_weights = {}
+    return match_int8(stash, weight)
+
+
 def _install_ov_lm_head(model: "torch.nn.Module") -> None:
-    """(Re)build `lm_head.cpu_linear` from the current weight: oneDNN by default, OV with OV_LM_HEAD=1."""
+    """(Re)build `lm_head.cpu_linear` from the current weight: OV by default on GPU, oneDNN on CPU (OV_LM_HEAD)."""
+    int4 = None
+    fn = None
     try:
         import vllm._cpu_ops as _ops
         from vllm.model_executor.layers.utils import dispatch_cpu_unquantized_gemm
+        from openvino.frontend.pytorch.torchdynamo.vllm.embedding import int4_embedding_of
         from openvino.frontend.pytorch.torchdynamo.vllm.lm_head import build_ov_lm_head
         lm_head = _find_lm_head(model)
         if lm_head is not None and hasattr(lm_head, "weight") and not lm_head.weight.is_meta:
-            fn = None
-            if os.environ.get("OV_LM_HEAD", "0") != "0":
+            device = _model_device(model)
+            int4 = int4_embedding_of(model, lm_head.weight)
+            on_ov = os.environ.get("OV_LM_HEAD", "0" if device.startswith("CPU") else "1") != "0"
+            if int4 is not None and not on_ov:
+                logger.warning("[OV plugin] lm_head is tied to an int4 embedding with no dense "
+                               "weight, so it runs on OV despite OV_LM_HEAD=0")
+            if on_ov or int4 is not None:
                 try:
-                    fn = build_ov_lm_head(lm_head.weight.data)
+                    fn = build_ov_lm_head(
+                        lm_head.weight.data, device=device, int4=int4,
+                        int8=None if int4 is not None else _int8_lm_head_source(model, lm_head.weight.data))
                 except Exception as _e:
                     logger.warning("[OV plugin] lm_head OV compile failed: %s", _e)
+            # Unread on the oneDNN path; drop the ~V*H bytes it holds.
+            model._ov_nncf_int8_weights = {}
             if fn is not None:
                 lm_head.cpu_linear = fn
-            else:
+            elif int4 is None:
                 _saved = getattr(_ops, "_supports_onednn", True)
                 _ops._supports_onednn = True
                 try:
@@ -79,7 +121,35 @@ def _install_ov_lm_head(model: "torch.nn.Module") -> None:
                 finally:
                     _ops._supports_onednn = _saved
     except Exception as _e:
-        logger.debug("[OV plugin] lm_head fast path unavailable: %s", _e)
+        # Warning, not debug: a silent fallback here once cost ~30% GPU decode speed unnoticed.
+        logger.warning("[OV plugin] lm_head fast path unavailable: %s", _e)
+    if int4 is not None and fn is None:
+        raise RuntimeError(
+            "OpenVINO vLLM backend: lm_head is tied to an int4 embedding, which has no dense "
+            "weight, and could not be compiled int4 on OV; set OV_INT4_EMBEDDING=0 to load it dense")
+
+
+def _fused_head_supported(model: Any) -> bool:
+    """The fused head traces lm_head into the graph: not when it is tied to an int4 embedding with no dense weight."""
+    from openvino.frontend.pytorch.torchdynamo.vllm.embedding import int4_embedding_of
+    lm_head = _find_lm_head(model)
+    if lm_head is not None and hasattr(lm_head, "weight") and int4_embedding_of(model, lm_head.weight) is not None:
+        logger.warning("[OV plugin] OV_FUSED_HEAD ignored: lm_head is tied to an int4 embedding")
+        return False
+    return True
+
+
+def _install_fused_lm_head(model: Any) -> None:
+    """Point the traced lm_head at the checkpoint's int8 table, if it has one; pops the stash either way."""
+    lm_head = _find_lm_head(model)
+    weight = getattr(lm_head, "weight", None)
+    int8 = None
+    if weight is not None and not weight.is_meta:
+        int8 = _int8_lm_head_source(model, weight.data)
+    model._ov_nncf_int8_weights = {}
+    if int8 is not None:
+        from openvino.frontend.pytorch.torchdynamo.vllm import fused_head
+        fused_head.use_int8_lm_head(lm_head, *int8)
 
 
 _KV_UPDATE_BACKENDS: dict[type, type] = {}
@@ -163,15 +233,68 @@ def _raise_dynamo_cache_limit() -> None:
         logger.debug("[OV plugin] dynamo fail_on_recompile_limit_hit enabled")
 
 
+# Forward inputs sized by the step's token count, and the index of that dim.
+# positions is [3, num_tokens] under M-RoPE, hence -1.
+_TOKEN_DIM_INPUTS = {"input_ids": 0, "positions": -1, "inputs_embeds": 0}
+
+
+def _mark_token_dim_dynamic(compiled_forward: "Callable[..., Any]",
+                            eager_forward: "Callable[..., Any]") -> "Callable[..., Any]":
+    """Wrap `compiled_forward` so dynamo's first trace has a symbolic token count.
+
+    Otherwise the profile run compiles a static model, then the first request a dynamic one.
+    """
+    import inspect
+    import torch
+    param_names = list(inspect.signature(eager_forward).parameters)
+
+    def forward(*args: Any, **kwargs: Any) -> Any:
+        for name, dim in _TOKEN_DIM_INPUTS.items():
+            tensor = kwargs.get(name)
+            if tensor is None and name in param_names and param_names.index(name) < len(args):
+                tensor = args[param_names.index(name)]
+            if isinstance(tensor, torch.Tensor) and tensor.dim() > 0:
+                torch._dynamo.maybe_mark_dynamic(tensor, dim if dim >= 0 else tensor.dim() + dim)
+        return compiled_forward(*args, **kwargs)
+
+    return forward
+
+
+_SELF_ROOTED_GUARD = re.compile(r"(\w+\()*self\b")
+
+
+def _drop_self_guards(guard_entries: "Sequence[Any]") -> list[bool]:
+    """Dynamo `guard_filter_fn`: drop guards rooted at `self`, keep those on inputs and globals.
+
+    Weights are OV constants, so `self` guards (~20k on Gemma 4, per step) can't change the graph.
+    """
+    # Names are source expressions, possibly wrapped: "self._modules[...]", "dict(type(self)...)".
+    keep = [not _SELF_ROOTED_GUARD.match(entry.name) for entry in guard_entries]
+    logger.debug("[OV plugin] dynamo guards: kept %d of %d", sum(keep), len(keep))
+    return keep
+
+
 def _compile_ov_forward(model: "torch.nn.Module", options: dict[str, Any]) -> None:
     import torch
-    model.forward = torch.compile(
-        model._ov_eager_forward,
+    from openvino.frontend.pytorch.torchdynamo.vllm import fused_head
+    if os.environ.get("OV_DYNAMO_FULL_GUARDS", "0") == "0":
+        options = dict(options, guard_filter_fn=_drop_self_guards)
+    fused = fused_head.enabled() and _fused_head_supported(model)
+    compiled = torch.compile(
+        fused_head.fused_forward(model) if fused else model._ov_eager_forward,
         backend="openvino",
         fullgraph=False,
         dynamic=None,
         options=options,
     )
+    forward = _mark_token_dim_dynamic(compiled, model._ov_eager_forward)
+    if not fused:
+        model.forward = forward
+        return
+    if getattr(model, "_ov_fused_step", None) is None:
+        model._ov_fused_step = fused_head._Step()
+        fused_head.install_compute_logits(model)
+    fused_head.install_forward(model, forward)
 
 
 def _rebuild_ov_model(runner: Any, model: "torch.nn.Module") -> None:
@@ -185,9 +308,14 @@ def _rebuild_ov_model(runner: Any, model: "torch.nn.Module") -> None:
         torch._dynamo.reset()
         options = dict(model._ov_compile_options, model_id=next(_next_model_id))
         _compile_ov_forward(model, options)
-    _install_ov_lm_head(model)
+    from openvino.frontend.pytorch.torchdynamo.vllm.embedding import install_compressed_embeddings
+    install_compressed_embeddings(model, _model_device(model))
+    if getattr(model, "_ov_fused_step", None) is None:
+        _install_ov_lm_head(model)
+    else:
+        _install_fused_lm_head(model)
     if recompiled and hasattr(runner, "warming_up_model"):
-        # As at load, the warmup takes dynamo's static first trace, so OV compiles only the dynamic graph.
+        # As at load: the warmup compiles the dynamic serving model, not the first request.
         runner.warming_up_model()
 
 
@@ -222,6 +350,8 @@ def _patch_cpu_model_runner() -> None:
     def patched_load_model(self: Any, load_dummy_weights: bool = False, *args: Any, **kwargs: Any) -> None:
         # vLLM's FC layers read _supports_onednn at load; restore it for a later non-OV model.
         is_ov = _ov_active(self)
+        global _host_scope_on
+        _host_scope_on = is_ov
         if not is_ov:
             try:
                 import vllm._cpu_ops as _ops
@@ -255,6 +385,7 @@ def _patch_cpu_model_runner() -> None:
         _model_dtype = getattr(getattr(self, "model_config", None), "dtype", None)
         if _model_dtype is not None:
             options["default_float_type"] = _model_dtype
+        options.update(_ov_user_options(self.vllm_config))
 
         from openvino.frontend.pytorch.torchdynamo.vllm import owns_kv_cache_update
         if owns_kv_cache_update(options):
@@ -281,23 +412,129 @@ def _patch_cpu_model_runner() -> None:
             _vh_aff.widen_affinity_if_needed()
         except Exception as _e:
             logger.debug("[OV plugin] affinity widen skipped: %s", _e)
+        try:
+            from openvino.frontend.pytorch.torchdynamo.vllm import side_channel as _sc
+            _sc.set_gdn_runner(self)
+        except Exception as _e:
+            logger.debug("[OV plugin] GDN state ownership skipped: %s", _e)
+        try:
+            from openvino.frontend.pytorch.torchdynamo.vllm import host_cores
+            host_cores.install()
+        except Exception as _e:
+            logger.debug("[OV plugin] host-core reservation skipped: %s", _e)
 
         _raise_dynamo_cache_limit()
+        _warn_if_spinning_single_process()
 
         logger.info("[OV plugin] Compiling model with torch.compile backend=openvino")
         # Stops dynamo specializing num_tokens==1, so decode reuses prefill's compiled model.
         import torch.fx.experimental._config as _dynamo_cfg
         _dynamo_cfg.backed_size_oblivious = True
+        # dynamic=None with only the token dim marked dynamic (see
+        # _mark_token_dim_dynamic) -- cheaper than dynamic=True (~1.7x
+        # steady-state cost), which symbolizes every dim.
         self.model._ov_eager_forward = self.model.forward
         self.model._ov_compile_options = options
         _compile_ov_forward(self.model, options)
 
-        # lm_head runs outside forward(), and disabling onednn left it on plain F.linear.
-        _install_ov_lm_head(self.model)
+        from openvino.frontend.pytorch.torchdynamo.vllm.embedding import install_compressed_embeddings
+        install_compressed_embeddings(self.model, _model_device(self.model))
+        if getattr(self.model, "_ov_fused_step", None) is not None:
+            # lm_head is traced into the graph; the runner reads the graph's outputs.
+            from openvino.frontend.pytorch.torchdynamo.vllm import fused_head
+            _install_fused_lm_head(self.model)
+            fused_head.install_runner_hooks()
+        else:
+            # lm_head runs outside forward(), and disabling onednn left it on plain F.linear.
+            _install_ov_lm_head(self.model)
+        # After the fused-head hooks, so the scope also covers their host-side sampling.
+        _scope_mrv2_host_threads()
 
     CPUModelRunner.load_model = patched_load_model
     CPUModelRunner._ov_plugin_patched = True
     logger.debug("[OV plugin] CPUModelRunner.load_model patched")
+
+
+# Whether the loaded model runs on OV: the MRV2 thread scoping below is class-wide.
+_host_scope_on = False
+
+
+def _scope_mrv2_host_threads() -> None:
+    """Run MRV2's host-side Triton kernels on one OpenMP thread (OV_HOST_SCOPED_THREADS=0 disables).
+
+    triton-cpu spreads each launch over every OpenMP thread, and OV runs set OMP_WAIT_POLICY=PASSIVE, so each launch
+    first wakes the sleeping pool: ~0.5 ms for kernels that need microseconds. Other torch ops keep vLLM's count.
+    """
+    if os.environ.get("OV_HOST_SCOPED_THREADS", "1") == "0":
+        return
+    try:
+        import torch
+        from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+        from vllm.v1.worker.gpu.sample.sampler import Sampler
+    except ImportError:
+        return  # Model Runner V1
+    if getattr(GPUModelRunner, "_ov_host_threads_scoped", False):
+        return
+
+    def scoped(fn: "Callable[..., Any]") -> "Callable[..., Any]":
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            threads = torch.get_num_threads()
+            if not _host_scope_on or threads == 1:
+                return fn(*args, **kwargs)
+            # vLLM stubs torch.set_num_threads once its threads are bound, hence the C entry point.
+            torch._C.set_num_threads(1)
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                torch._C.set_num_threads(threads)
+        return wrapper
+
+    for owner, name in ((GPUModelRunner, "prepare_inputs"), (GPUModelRunner, "prepare_attn"),
+                        (GPUModelRunner, "postprocess_sampled"), (Sampler, "__call__")):
+        setattr(owner, name, scoped(getattr(owner, name)))
+    GPUModelRunner._ov_host_threads_scoped = True
+
+
+# The worker's execute_model call after which the serving-time objects are frozen too.
+_GC_FREEZE_STEP = 8
+
+
+def _patch_gc_freeze() -> None:
+    """gc.freeze() after warmup and again early in serving, for OV runs (OV_GC_FREEZE=0 disables).
+
+    The worker holds ~1M long-lived objects (model, vLLM state, compiled OV models), which a full collection scans
+    in ~160 ms; frozen, collections scan only what serving allocates. vLLM freezes its GPU worker, not the CPU one.
+    """
+    if os.environ.get("OV_GC_FREEZE", "1") == "0":
+        return
+    try:
+        from vllm.v1.worker.cpu.model_runner import CPUModelRunner
+    except Exception:
+        return
+    if getattr(CPUModelRunner, "_ov_gc_freeze_patched", False):
+        return
+    import gc
+    _orig_warmup = CPUModelRunner.warming_up_model
+    _orig_execute = CPUModelRunner.execute_model
+
+    def warming_up_model(self: Any, *args: Any, **kwargs: Any) -> Any:
+        out = _orig_warmup(self, *args, **kwargs)
+        if _ov_active(self):
+            gc.collect()
+            gc.freeze()
+        return out
+
+    def execute_model(self: Any, *args: Any, **kwargs: Any) -> Any:
+        steps = getattr(self, "_ov_gc_steps", 0) + 1
+        if steps <= _GC_FREEZE_STEP:
+            self._ov_gc_steps = steps
+            if steps == _GC_FREEZE_STEP and _ov_active(self):
+                gc.freeze()
+        return _orig_execute(self, *args, **kwargs)
+
+    CPUModelRunner.warming_up_model = warming_up_model
+    CPUModelRunner.execute_model = execute_model
+    CPUModelRunner._ov_gc_freeze_patched = True
 
 
 def _patch_reload_weights() -> None:
@@ -340,7 +577,14 @@ def _patch_worker_update_weights() -> None:
         _orig_finish_weight_update(self, *args, **kwargs)
         model_runner = getattr(self, "model_runner", None)
         if model_runner is not None and _ov_active(model_runner):
-            _rebuild_ov_model(model_runner, model_runner.get_model())
+            model = model_runner.get_model()
+            if hasattr(model, "modules") and any(
+                    getattr(m, "_ov_nncf_int4", None) is not None for m in model.modules()):
+                # The dense table was never loaded, so a partial sync would rebuild from garbage.
+                raise RuntimeError(
+                    "OpenVINO vLLM backend: weight updates need the dense embedding, which an int4 "
+                    "embedding never loads; set OV_INT4_EMBEDDING=0 to load it")
+            _rebuild_ov_model(model_runner, model)
 
     CPUWorker.finish_weight_update = patched_finish_weight_update
     CPUWorker._ov_plugin_update_patched = True
@@ -495,6 +739,17 @@ def _patch_omp_wait_policy() -> None:
     OMPProcessManager._ov_plugin_omp_patched = True
 
 
+def _warn_if_spinning_single_process() -> None:
+    """Warn when an in-process engine runs without OMP_WAIT_POLICY.
+
+    No worker is spawned, so _patch_omp_wait_policy never applies; the script must set it before importing torch.
+    """
+    if os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING", "1") == "0" and "OMP_WAIT_POLICY" not in os.environ:
+        logger.warning(
+            "[OV plugin] VLLM_ENABLE_V1_MULTIPROCESSING=0 without OMP_WAIT_POLICY: torch's OpenMP "
+            "threads will spin on the cores OV needs; set OMP_WAIT_POLICY=PASSIVE before importing torch")
+
+
 def _patch_lazy_kv_cache() -> None:
     """Allocate the KV pool with torch.empty (OV_LAZY_KVCACHE=1): PA writes each block before reading it."""
     if os.environ.get("OV_LAZY_KVCACHE", "0") == "0":
@@ -545,6 +800,7 @@ def register() -> None:
     _patch_kv_cache_default()
     _patch_omp_wait_policy()
     _patch_cpu_model_runner()
+    _patch_gc_freeze()
     _patch_reload_weights()
     _patch_worker_update_weights()
     _patch_lazy_kv_cache()
