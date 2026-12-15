@@ -43,11 +43,9 @@ DecoderRunner::DecoderRunner(std::shared_ptr<GgmlModel> model, const RunnerConfi
     // Padding rows of a partially filled graph write their K/V to the bottom slots, which every
     // window contains; sequence index i lives in slot m_scratch_slots + i.
     const auto all_inputs = main.input_names();
+    // Recurrent models have bucket graphs too; the prefill loop feeds them only whole chunks
+    // (pick with whole_chunks), so no padding row enters a recurrent state.
     m_recurrent = main.has_recurrent_state();
-    OPENVINO_ASSERT(!m_recurrent || m_graphs.max_tokens() == 1,
-                    "[GGML] recurrent models take 1-token graphs only: padding rows would enter the recurrent state (graph has ",
-                    m_graphs.max_tokens(),
-                    " rows)");
     {
         std::string arch;
         main.gguf_meta_str("general.architecture", arch);
@@ -337,7 +335,7 @@ void DecoderRunner::infer(const TensorMap& inputs, const TensorMap& outputs) {
             // The ring needs at most U slots; once `first` passes U, only the full-width graph
             // (n_kv == max_n_kv) covers the wrapped cells.
             return m_scratch_slots + std::min(first + rows, usable);
-        });
+        }, /*whole_chunks=*/m_recurrent);
         const size_t chunk = std::min(n_new - done, graph.tokens);
         Rows rows;
         rows.first_index = first;

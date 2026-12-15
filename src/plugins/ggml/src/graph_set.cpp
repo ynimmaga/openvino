@@ -29,9 +29,19 @@ GraphSet::GraphSet(std::shared_ptr<GgmlModel> main, const RunnerConfig& config) 
     const size_t main_n_kv = main->context_size();
     OPENVINO_ASSERT(main_n_kv > 0, "[GGML] decoder graph reports no context size");
     m_graphs.push_back({main_tokens, main_n_kv, std::move(main)});
-    // Padding rows would enter a recurrent state, so recurrent models prefill one token per pass.
     const bool recurrent = m_graphs.front().model->has_recurrent_state();
-    for (size_t tokens : recurrent ? std::vector<size_t>{} : config.prefill_buckets) {
+    // Recurrent models take bucket graphs too, but only the stateful runner uses them: it feeds a
+    // bucket only whole chunks, so no padding row enters a recurrent state (the paged runner packs
+    // rows from several sequences and keeps the 1-token graphs). A partial prompt remainder then
+    // falls to the smaller bucket sizes: recurrent buckets also halve down to 2, so a remainder
+    // decomposes into at most log2(bucket) passes instead of one-token steps.
+    std::vector<size_t> bucket_sizes = (recurrent && config.paged) ? std::vector<size_t>{} : config.prefill_buckets;
+    if (recurrent && !config.paged && !bucket_sizes.empty()) {
+        for (size_t tokens = bucket_sizes.back() / 2; tokens >= 2; tokens /= 2) {
+            bucket_sizes.push_back(tokens);
+        }
+    }
+    for (size_t tokens : bucket_sizes) {
         // The paged runner packs at most one KV block of rows per pass and samples any of them.
         if (config.paged) {
             tokens = std::min<size_t>(tokens, 32);
@@ -99,13 +109,17 @@ size_t GraphSet::max_tokens() const {
 }
 
 const GraphSet::Graph& GraphSet::pick(size_t remaining,
-                                      const std::function<size_t(size_t rows)>& slots_needed) const {
+                                      const std::function<size_t(size_t rows)>& slots_needed,
+                                      bool whole_chunks) const {
     std::set<size_t> token_counts;
     for (const auto& g : m_graphs) {
         token_counts.insert(g.tokens);
     }
+    // With whole_chunks (recurrent models) a graph may take only its full token count: a partial
+    // chunk's padding rows would enter a recurrent state. The 1-token step graph always qualifies.
     auto t = token_counts.lower_bound(remaining);
-    const size_t preferred = t != token_counts.end() ? *t : *token_counts.rbegin();
+    const size_t preferred = whole_chunks ? (t != token_counts.begin() ? *std::prev(t) : 1)
+                                          : (t != token_counts.end() ? *t : *token_counts.rbegin());
     // A token count may only exist for small windows; fall back to fewer rows per pass then.
     size_t need = 0;
     for (auto it = token_counts.rbegin(); it != token_counts.rend(); ++it) {

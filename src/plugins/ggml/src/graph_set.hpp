@@ -71,8 +71,12 @@ public:
 
     /// The graph for the next forward pass over `remaining` rows: the smallest token count that fits
     /// them (else the largest), then the smallest window holding the slots that `slots_needed(rows)`
-    /// reports for that many rows. Throws when no window is large enough.
-    const Graph& pick(size_t remaining, const std::function<size_t(size_t rows)>& slots_needed) const;
+    /// reports for that many rows. Throws when no window is large enough. With `whole_chunks` (the
+    /// stateful runner on recurrent models) only graphs taking at most `remaining` rows are
+    /// considered, so no pass carries padding rows into a recurrent state.
+    const Graph& pick(size_t remaining,
+                      const std::function<size_t(size_t rows)>& slots_needed,
+                      bool whole_chunks = false) const;
 
 private:
     std::vector<Graph> m_graphs;  // [0] is the main graph
