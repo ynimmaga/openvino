@@ -697,7 +697,7 @@ private:
                                              required_attr<float>(op, "scale"),
                                              attr<float>(op, "max_bias", 0.0f),
                                              attr<float>(op, "kq_soft_cap", 0.0f));
-        ggml_flash_attn_ext_set_prec(r, GGML_PREC_F32);
+        ggml_prec_set_acc(r, GGML_PREC_F32);
         if (sinks) {
             ggml_flash_attn_ext_add_sinks(r, sinks);
         }

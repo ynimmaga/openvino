@@ -56,7 +56,9 @@ endif()
 
 # Pinned. Bumping this is a deliberate act: ggml syncs its backends FROM llama.cpp, so a bump can
 # change kernel behaviour. Re-run the archprobe op sweep after changing it.
-set(OV_GGML_GIT_TAG "v0.23.0")
+# 0.29.0: the version the dumped artifacts were generated with; its Vulkan flash attention handles
+# 256-head masked prefills (gemma-4) where 0.23.0 fell back to a path ~10x slower than the CPU.
+set(OV_GGML_GIT_TAG "v0.29.0")
 
 if(ENABLE_GGML_VULKAN)
     # ggml compiles its Vulkan shaders to SPIR-V at build time and needs a GLSL compiler to do
