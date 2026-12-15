@@ -32,6 +32,9 @@ struct GGUF_FRONTEND_API BuildContext {
     detail::WeightStore* weights = nullptr;
     const ProjectorRegistry* projectors = nullptr;
     std::string component;
+    // The GGML device consumes the graph with its own emitter: blocks must stay on ggml-emittable
+    // ops and skip converter-only layouts (e.g. the fused-GatherMatmul MoE form).
+    bool ggml_device = false;
 };
 
 // Whole-model builder for any family, registered through ArchitectureDefinition.

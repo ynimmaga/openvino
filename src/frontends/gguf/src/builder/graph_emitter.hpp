@@ -31,7 +31,14 @@ public:
     // `weights` is the parser's tensor table; it is referenced, not copied, and must outlive the emitter.
     GraphEmitter(const GgufWeightTable& weights,
                  std::string arch,
-                 const std::unordered_map<std::string, CreatorFunction>* translators = nullptr);
+                 const std::unordered_map<std::string, CreatorFunction>* translators = nullptr,
+                 bool ggml_device = false);
+
+    // True when the GGML device consumes the graph (build_graph): converter-only layouts, whose
+    // tensors land in model_extra_inputs instead of graph ops, must stay off.
+    bool for_ggml() const {
+        return m_ggml_device;
+    }
 
     // ---- graph under construction ----
     const std::shared_ptr<GgufGraph>& graph() const {
@@ -125,6 +132,7 @@ private:
     // ops (or tied, e.g. MQA tie-V) is emitted once.
     std::set<std::string> m_emitted_weights;
     const GraphEmitter* m_weight_source = nullptr;
+    bool m_ggml_device = false;
     int64_t m_hadamard_block = 0;
     int64_t m_hadamard_v_heads = 0;
     int64_t m_hadamard_k_heads = 0;

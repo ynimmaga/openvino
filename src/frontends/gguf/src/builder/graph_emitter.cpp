@@ -36,11 +36,13 @@ std::string strip_weight_suffix(const std::string& name) {
 
 GraphEmitter::GraphEmitter(const GgufWeightTable& weights,
                            std::string arch,
-                           const std::unordered_map<std::string, CreatorFunction>* translators)
+                           const std::unordered_map<std::string, CreatorFunction>* translators,
+                           bool ggml_device)
     : m_weights(weights),
       m_arch(std::move(arch)),
       m_graph(std::make_shared<GgufGraph>()),
-      m_translators(translators ? *translators : get_supported_ops()) {}
+      m_translators(translators ? *translators : get_supported_ops()),
+      m_ggml_device(ggml_device) {}
 
 const ov::Shape& GraphEmitter::weight_shape(const std::string& name) const {
     if (const auto it = m_graph_weights.find(name); it != m_graph_weights.end()) {

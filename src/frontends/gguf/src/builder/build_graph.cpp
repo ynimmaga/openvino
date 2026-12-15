@@ -29,12 +29,15 @@ const ArchRegistry& ggml_device_arch_registry() {
 
 std::shared_ptr<const GgufGraph> build_graph(const std::filesystem::path& file) {
     // The component selects the graph the architecture builds; "" is the main decoder graph
-    // (the only component the GGML device runs).
-    return load_gguf_builder(file, ggml_device_arch_registry())(get_supported_ops(), /*component=*/"");
+    // (the only component the GGML device runs). ggml_device keeps the blocks on ggml-emittable
+    // ops (no converter-only layouts).
+    return make_gguf_builder(get_gguf_data(file), ggml_device_arch_registry(), /*ggml_device=*/true)(
+        get_supported_ops(), /*component=*/"");
 }
 
 std::shared_ptr<const GgufGraph> build_graph(const std::vector<std::filesystem::path>& files) {
-    return load_gguf_builder(files, ggml_device_arch_registry())(get_supported_ops(), /*component=*/"");
+    return make_gguf_builder(get_gguf_data(files), ggml_device_arch_registry(), /*ggml_device=*/true)(
+        get_supported_ops(), /*component=*/"");
 }
 
 GgufGraphWeight graph_weight(const GgufOp& op) {

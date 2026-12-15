@@ -83,7 +83,7 @@ ov::AnyMap extract_generation_config(const GgufMetadata& metadata) {
 
 }  // namespace
 
-GraphBuilder make_gguf_builder(GGUFLoad loaded, const ArchRegistry& registry) {
+GraphBuilder make_gguf_builder(GGUFLoad loaded, const ArchRegistry& registry, bool ggml_device) {
     auto data = std::make_shared<GGUFLoad>(std::move(loaded));
     auto& metadata = std::get<0>(*data);
 
@@ -111,7 +111,7 @@ GraphBuilder make_gguf_builder(GGUFLoad loaded, const ArchRegistry& registry) {
                        registry.describe_supported(),
                        ". Register an ArchitectureExtension.");
     }
-    return [data, definition = *definition, projectors = registry.projectors()](
+    return [data, definition = *definition, projectors = registry.projectors(), ggml_device](
                const std::unordered_map<std::string, CreatorFunction>& translators,
                const std::string& component) {
         const auto& [metadata, weights, mmap] = *data;
@@ -120,6 +120,7 @@ GraphBuilder make_gguf_builder(GGUFLoad loaded, const ArchRegistry& registry) {
         detail::WeightStore weight_store{weights, &translators};
         BuildContext ctx{meta_view, meta_view.architecture(), &weight_store, &projectors};
         ctx.component = component;
+        ctx.ggml_device = ggml_device;
         auto builder = definition.factory(ctx);
         OPENVINO_ASSERT(builder, "[GGUF] architecture handler '", definition.id, "' returned no builder");
         auto graph = builder->build();
