@@ -147,6 +147,8 @@ DecoderConfig::DecoderConfig(const DecoderParameters& p, const GgufWeightTable& 
     ple_head_offsets = p.ple.head_offsets;
     ple_head_vocab_sizes = p.ple.head_vocab_sizes;
     ple_layer_multipliers = p.ple.layer_multipliers;
+    ssm_sigmoid_gate = p.hybrid.sigmoid_output_gate;
+    ssm_l2_eps_under_sqrt = p.hybrid.l2_norm_eps_under_sqrt;
     n_expert = p.experts.count;
     n_expert_used = p.experts.used;
     const int dense_lead = p.experts.dense_lead;
@@ -232,6 +234,14 @@ DecoderConfig::DecoderConfig(const DecoderParameters& p, const GgufWeightTable& 
                   (o && o->sliding_window ? *o->sliding_window
                                           : !p.attention.sliding_on_attention_layers && periodic_or_listed_swa(il));
     }
+    sparse = p.attention.sparse;
+    if (sparse.key_block_size > 0) {
+        OPENVINO_ASSERT(sparse.key_block_size > 1 && sparse.token_budget > 0 &&
+                            sparse.token_budget % sparse.key_block_size == 0 && sparse.index_heads > 0 &&
+                            sparse.index_head_size > 0 && valid_layer_count(sparse.layers.size()) &&
+                            !sparse.layers.empty(),
+                        "[GGUF] invalid block-sparse attention configuration");
+    }
     m_layers.resize(n_layer);
     for (int il = 0; il < n_layer; ++il) {
         const auto* o = layer_overrides(il);
@@ -263,6 +273,7 @@ DecoderConfig::DecoderConfig(const DecoderParameters& p, const GgufWeightTable& 
                                                                : p.hybrid.full_attention_interval > 0 &&
                                                                      (il + 1) % p.hybrid.full_attention_interval != 0;
         layer.ple = std::find(p.ple.layers.begin(), p.ple.layers.end(), il) != p.ple.layers.end();
+        layer.sparse = !layer.recurrent && sparse.key_block_size > 0 && sparse.layers.at(il) != 0;
     }
     std::string attention_probe = "blk.0.";
     int attention_layer = 0;

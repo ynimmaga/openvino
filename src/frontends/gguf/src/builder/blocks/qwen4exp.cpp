@@ -299,7 +299,9 @@ std::string qwen4exp_layer(GraphEmitter& e,
     if (cfg.is_recurrent_layer(il)) {
         cur = gated_delta_net(e, cfg, il, cur);
     } else {
-        cur = attention(e, cfg, kv, il, cur);
+        // Dense attention: the GGML emitter has no QSA ops, and at the contexts the GGML device
+        // runs the sparse token budget selects every block, so this matches llama.cpp.
+        cur = attention(e, cfg, kv, il, cur, /*force_dense=*/true);
     }
 
     // last layer: crop to the output rows before the per-token tail (llama.cpp crop_before_nextn)

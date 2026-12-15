@@ -95,6 +95,7 @@ DecoderParameters decoder_family_defaults(const std::string& arch, int layers, i
                                              "qwen3next",
                                              "qwen3vlmoe",
                                              "qwen35moe",
+                                             "qwen4exp",
                                              "ernie4_5-moe",
                                              "mellum",
                                              "gemma4"});
@@ -110,6 +111,8 @@ DecoderParameters decoder_family_defaults(const std::string& arch, int layers, i
         p.normalization.qk_norm = true;
         p.normalization.qk_full_width = false;
         p.model_contract.batchable_recurrent = true;
+        p.hybrid.sigmoid_output_gate = arch == "qwen4exp";
+        p.hybrid.l2_norm_eps_under_sqrt = arch == "qwen4exp";
     }
     if (arch == "qwen4exp") {
         // llama.cpp: build_moe_ffn(..., LLM_FFN_SILU, /*normalize_weights=*/true, ...,

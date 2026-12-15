@@ -32,10 +32,15 @@ struct KvCachePlan {
 // `attn_norm` is the pre-attention normed hidden. Returns the sublayer output tensor name BEFORE
 // the residual add, matching what gated_delta_net() returns for the recurrent layers, so the
 // decoder's shared FFN tail consumes either interchangeably.
+//
+// `force_dense` builds FLASH_ATTN_EXT even on block-sparse layers. The GGML device uses it for
+// qwen4exp: its emitter has no QSA/SPARSE_ATTENTION ops, and at the contexts it runs the token
+// budget selects every block, so dense attention is numerically identical to the sparse one.
 std::string attention(GraphEmitter& e,
                       const DecoderConfig& cfg,
                       const KvCachePlan& kv,
                       int il,
-                      const std::string& attn_norm);
+                      const std::string& attn_norm,
+                      bool force_dense = false);
 
 }  // namespace ov::frontend::gguf::blocks

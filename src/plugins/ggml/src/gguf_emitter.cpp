@@ -883,7 +883,8 @@ private:
         if (derive_weight(op)) {
             return;
         }
-        if (op.op_type != "GGML_OP_GATED_DELTA_NET") {
+        const bool topk_with_weights = op.op_type == "GGML_OP_TOP_K" && attr<bool>(op, "normalized_weights", false);
+        if (op.op_type != "GGML_OP_GATED_DELTA_NET" && !topk_with_weights) {
             reject_unsupported_attributes(op);
         }
         const std::string& type = op.op_type;
@@ -924,6 +925,28 @@ private:
                             "': grouped expert selection is not supported yet");
             // llama.cpp selects experts with argsort + view: the indices come sorted by value.
             t = ggml_argsort_top_k(m_ctx, contiguous(in(0).t), static_cast<int>(required_attr<int64_t>(op, "k")));
+            if (attr<bool>(op, "normalized_weights", false)) {
+                // The top-k values divided by their sum over K, as the second output: the builder's
+                // topk-weights router form. The frontend reshapes this into [1, K, tokens, 1] itself;
+                // llama.cpp's 6.1e-5 floor on the sum cannot bind (the k largest of E softmax values
+                // sum to at least k / E), matching the OpenVINO translator.
+                OPENVINO_ASSERT(op.extra_output_names.size() == 1,
+                                "[GGML] TOP_K '",
+                                op.name,
+                                "': normalized_weights needs exactly one extra output");
+                const int64_t K = t->ne[0], tokens = t->ne[1];
+                ggml_tensor* data = contiguous(in(0).t);
+                // ggml_get_rows pairs rows over ne[2]; promote [E, tokens] to [1, E, tokens] like the
+                // op_case-10 routing gather.
+                ggml_tensor* values = ggml_get_rows(m_ctx, ggml_reshape_3d(m_ctx, data, 1, data->ne[0], tokens), t);
+                ggml_tensor* sum = ggml_sum_rows(m_ctx, ggml_permute(m_ctx, values, 1, 0, 2, 3));
+                ggml_tensor* norm = ggml_div(m_ctx, values, ggml_repeat(m_ctx, sum, values));
+                // [K, tokens], matching the OpenVINO translator's TopK values output; the frontend
+                // reshapes this into the 4D routing weights itself.
+                ggml_tensor* weights = ggml_reshape_2d(m_ctx, norm, K, tokens);
+                const std::string& weights_name = op.extra_output_names[0];
+                m_values[weights_name] = make(weights, recorded_rank(weights_name, 2), weights_name);
+            }
         } else if (type == "GGML_OP_MUL_MAT_ID") {
             const Value experts = in(0), b = in(1), ids = in(2);
             ggml_tensor* x = b.t;

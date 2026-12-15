@@ -12,14 +12,29 @@
 
 namespace ov::frontend::gguf {
 
+namespace {
+// The GGML device runs the generic decoder-family builders (GGML ops, translated by the plugin's
+// own emitter). The catalog's dedicated qwen4exp builder emits OpenVINO ops (QSAIndexer,
+// SparseAttention, NGramHashFunction) that only the OpenVINO devices translate, so for the GGML
+// device qwen4exp resolves back to the decoder family with the qwen4exp blocks.
+const ArchRegistry& ggml_device_arch_registry() {
+    static const ArchRegistry registry = [] {
+        ArchRegistry r(builtin_architectures());
+        r.add(make_decoder_architecture("qwen4exp", RopeMode::Interleaved), RegistrationMode::Replace);
+        return r;
+    }();
+    return registry;
+}
+}  // namespace
+
 std::shared_ptr<const GgufGraph> build_graph(const std::filesystem::path& file) {
     // The component selects the graph the architecture builds; "" is the main decoder graph
     // (the only component the GGML device runs).
-    return load_gguf_builder(file, default_arch_registry())(get_supported_ops(), /*component=*/"");
+    return load_gguf_builder(file, ggml_device_arch_registry())(get_supported_ops(), /*component=*/"");
 }
 
 std::shared_ptr<const GgufGraph> build_graph(const std::vector<std::filesystem::path>& files) {
-    return load_gguf_builder(files, default_arch_registry())(get_supported_ops(), /*component=*/"");
+    return load_gguf_builder(files, ggml_device_arch_registry())(get_supported_ops(), /*component=*/"");
 }
 
 GgufGraphWeight graph_weight(const GgufOp& op) {
