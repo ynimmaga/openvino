@@ -89,7 +89,7 @@ git clone -b ggml_cgraph_loader https://github.com/ynimmaga/openvino.git
 cd openvino && git submodule update --init --recursive
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DENABLE_GGML_CGRAPH_LOADER=ON \
-      -Dggml_DIR=/path/to/ggml-install/lib/cmake/ggml   # optional; omit to fetch ggml v0.23.0
+      -Dggml_DIR=/path/to/ggml-install/lib/cmake/ggml   # optional; omit to fetch ggml v0.29.0
 ninja -C build
 ```
 
