@@ -56,7 +56,7 @@ endif()
 
 # Pinned. Bumping this is a deliberate act: ggml syncs its backends FROM llama.cpp, so a bump can
 # change kernel behaviour. Re-run the archprobe op sweep after changing it.
-set(OV_GGML_GIT_TAG "v0.23.0")
+set(OV_GGML_GIT_TAG "v0.29.0")
 
 if(ENABLE_GGML_VULKAN)
     # ggml compiles its Vulkan shaders to SPIR-V at build time and needs a GLSL compiler to do
@@ -105,9 +105,12 @@ FetchContent_Declare(ggml
     GIT_SHALLOW    TRUE
     GIT_PROGRESS   TRUE
     # 1) PTQ1_0, PrismML's ternary quant type (Ternary-Bonsai GGUFs): CPU kernels only, small and additive.
+    #    Vulkan device init skips the enum gap and disables Vulkan matmul for PTQ1_0, so it falls back to CPU
+    #    (same as ynimmaga/openvino ba94a8299cd; without it the scheduler aborted on these weights on Intel).
     # 2) GGML_MAX_NAME 64 -> 128: some GGUFs (Qwen-Image-2.1 from unsloth) carry tensor names up to 71 characters.
     # 3) Vulkan host-read barrier: readbacks through copyBuffer lacked the eTransferWrite -> eHostRead barrier the
     #    spec requires before the host reads the copy, so async reads on an Intel UMA iGPU returned stale data.
+    #    v0.29.0 adds the barrier only to the synchronous UMA read (ggml_vk_buffer_read_2d), not to these async paths.
     PATCH_COMMAND  ${CMAKE_COMMAND} -DOV_GGML_GIT_TAG=${OV_GGML_GIT_TAG}
                        "-DPATCH=${CMAKE_CURRENT_SOURCE_DIR}/patches/ggml-ptq1_0.patch|${CMAKE_CURRENT_SOURCE_DIR}/patches/ggml-max-name.patch|${CMAKE_CURRENT_SOURCE_DIR}/patches/ggml-vk-host-read-barrier.patch"
                        -P ${CMAKE_CURRENT_SOURCE_DIR}/patches/apply_patch.cmake)

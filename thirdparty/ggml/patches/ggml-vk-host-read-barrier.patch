@@ -1,14 +1,46 @@
+diff --git a/src/ggml-vulkan/ggml-vulkan-buffers.cpp b/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+index 4e60df4..c5ea90d 100644
+--- a/src/ggml-vulkan/ggml-vulkan-buffers.cpp
++++ b/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+@@ -648,6 +648,7 @@ bool ggml_vk_buffer_read_2d_async(vk_context subctx, vk_buffer& src, size_t offs
+         // Memory is pinned, use as staging buffer
+         ggml_vk_sync_buffers(nullptr, subctx);
+         subctx->s->buffer->buf.copyBuffer(src->buffer, buf->buffer, slices);
++        ggml_vk_host_read_barrier(subctx);
+ 
+         return true;
+     }
+@@ -680,6 +681,7 @@ bool ggml_vk_buffer_read_2d_async(vk_context subctx, vk_buffer& src, size_t offs
+ 
+     ggml_vk_sync_buffers(nullptr, subctx);
+     subctx->s->buffer->buf.copyBuffer(src->buffer, staging_buffer->buffer, staging_slices);
++    ggml_vk_host_read_barrier(subctx);
+ 
+     if (width == dpitch) {
+         deferred_memcpy(dst, staging_buffer->ptr, staging_size, &subctx->out_memcpys);
+diff --git a/src/ggml-vulkan/ggml-vulkan-common.h b/src/ggml-vulkan/ggml-vulkan-common.h
+index 0ac0f8b..c41dcda 100644
+--- a/src/ggml-vulkan/ggml-vulkan-common.h
++++ b/src/ggml-vulkan/ggml-vulkan-common.h
+@@ -79,6 +79,7 @@ void ggml_vk_command_pool_cleanup(vk_device& device, vk_command_pool& p);
+ void ggml_vk_queue_command_pools_cleanup(vk_device& device);
+ vk_subbuffer ggml_vk_subbuffer(const ggml_backend_vk_context* ctx, const vk_buffer& buf, size_t offset = 0);
+ void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subctx);
++void ggml_vk_host_read_barrier(vk_context& subctx);
+ void ggml_vk_set_event(vk_context& ctx, vk::Event& event);
+ void ggml_vk_wait_events(vk_context& ctx, std::vector<vk::Event>&& events);
+ vk_subbuffer ggml_vk_tensor_subbuffer(const ggml_backend_vk_context * ctx, const ggml_tensor * tensor, bool allow_misalign = false);
 diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
-index a04a6b2..b96a91c 100644
+index 89f0470..28c3912 100644
 --- a/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -3727,6 +3727,17 @@ static void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subct
+@@ -1170,6 +1170,17 @@ void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subctx) {
      );
  }
  
 +// Makes a transfer write visible to a host read after the fence wait; a fence alone only covers
 +// device accesses (Vulkan spec, Fences). Needed before the CPU reads a buffer copyBuffer wrote.
-+static void ggml_vk_host_read_barrier(vk_context& subctx) {
++void ggml_vk_host_read_barrier(vk_context& subctx) {
 +    subctx->s->buffer->buf.pipelineBarrier(
 +        vk::PipelineStageFlagBits::eTransfer,
 +        vk::PipelineStageFlagBits::eHost,
@@ -20,23 +52,7 @@ index a04a6b2..b96a91c 100644
  static void ggml_vk_reset_event(vk_context& ctx, vk::Event& event) {
      VK_LOG_DEBUG("ggml_vk_set_event()");
  
-@@ -8662,6 +8673,7 @@ static bool ggml_vk_buffer_read_2d_async(vk_context subctx, vk_buffer& src, size
-         // Memory is pinned, use as staging buffer
-         ggml_vk_sync_buffers(nullptr, subctx);
-         subctx->s->buffer->buf.copyBuffer(src->buffer, buf->buffer, slices);
-+        ggml_vk_host_read_barrier(subctx);
- 
-         return true;
-     }
-@@ -8694,6 +8706,7 @@ static bool ggml_vk_buffer_read_2d_async(vk_context subctx, vk_buffer& src, size
- 
-     ggml_vk_sync_buffers(nullptr, subctx);
-     subctx->s->buffer->buf.copyBuffer(src->buffer, staging_buffer->buffer, staging_slices);
-+    ggml_vk_host_read_barrier(subctx);
- 
-     if (width == dpitch) {
-         deferred_memcpy(dst, staging_buffer->ptr, staging_size, &subctx->out_memcpys);
-@@ -16755,6 +16768,7 @@ static void ggml_backend_vk_get_tensor_2d_async(ggml_backend_t backend, const gg
+@@ -13475,6 +13486,7 @@ static void ggml_backend_vk_get_tensor_2d_async(ggml_backend_t backend, const gg
          }
  
          compute_ctx->s->buffer->buf.copyBuffer(buf->buffer, ctx->sync_staging->buffer, slices);

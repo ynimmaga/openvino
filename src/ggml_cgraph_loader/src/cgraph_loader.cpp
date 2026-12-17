@@ -377,7 +377,8 @@ struct Loader {
             // move values across quantization steps once they are stored in a q8_0/q4_0 cache.
             ggml_tensor* r = ggml_mul_mat(c, a, b);
             if (const int32_t prec = i_param(n, 0)) {
-                ggml_mul_mat_set_prec(r, static_cast<ggml_prec>(prec));
+                // ggml 0.29.0 deprecates ggml_mul_mat_set_prec (C4996 is an error under /sdl); same op_params[0]
+                OPENVINO_ASSERT(ggml_prec_set_acc(r, static_cast<ggml_prec>(prec)), "[GGML] MUL_MAT: ggml_prec_set_acc failed");
             }
             if (const int32_t hint = i_param(n, 1)) {
                 ggml_mul_mat_set_hint(r, static_cast<ggml_op_hint>(hint));
@@ -534,7 +535,8 @@ struct Loader {
                                                  f_param(n, 2));
             // The dumped graph records FA's output type; llama.cpp sets it explicitly and the
             // default does not always match.
-            ggml_flash_attn_ext_set_prec(r, GGML_PREC_F32);
+            // ggml_flash_attn_ext_set_prec is deprecated in ggml 0.29.0; ggml_prec_set_acc writes the same op_params[3]
+            OPENVINO_ASSERT(ggml_prec_set_acc(r, GGML_PREC_F32), "[GGML] FLASH_ATTN_EXT: ggml_prec_set_acc failed");
             if (n["inputs"].size() > 4) {
                 ggml_flash_attn_ext_add_sinks(r, in(n, 4));  // per-head attention sinks (gpt-oss)
             }
