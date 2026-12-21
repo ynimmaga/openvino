@@ -101,12 +101,16 @@ public:
         m_auxiliaryNetworkMemoryControl->releaseMemory();
     }
 
-    void allocateMemory() const {
+    // returns true if any memory was (re)allocated
+    [[nodiscard]] bool allocateMemory() const {
+        bool allocated = false;
         for (const auto& controlUnit : m_auxiliaryNetworkMemoryControl->controlUnits()) {
             if (!controlUnit->allocated()) {
                 controlUnit->allocateMemory();
+                allocated = true;
             }
         }
+        return allocated;
     }
 
 private:

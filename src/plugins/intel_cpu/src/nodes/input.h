@@ -24,6 +24,9 @@ namespace ov::intel_cpu::node {
 
 class Input : public Node {
 public:
+    [[nodiscard]] bool updatesDependOnInputsOnly() const override {
+        return true;
+    }
     struct InputConfig {
         MemoryDescPtr desc;
         bool inPlace;

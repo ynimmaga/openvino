@@ -271,6 +271,7 @@ set(CPU_FUNC_TESTS_CUSTOM_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/selective_ssm.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/seq_native_order.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/shape_infer_subgraph.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/shape_update_skip.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/shapeof_any_layout.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/split_concat_add.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/split_matmul_concat.cpp
@@ -838,6 +839,7 @@ set(TMP_LIST_OF_COMMON_SUBGRAPH_TESTS
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/selective_ssm.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/seq_native_order.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/shape_infer_subgraph.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/shape_update_skip.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/shapeof_any_layout.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/split_concat_add.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/split_matmul_concat.cpp
