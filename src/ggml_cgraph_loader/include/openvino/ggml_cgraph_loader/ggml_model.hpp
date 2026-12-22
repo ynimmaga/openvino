@@ -140,6 +140,10 @@ public:
     size_t context_size() const;
     /// Rows (tokens) per forward pass the graph was built for. 0 if the source did not record it.
     size_t token_count() const;
+    /// GGUF names of the RoPE factor weights the graph binds (rope_freqs, rope_factors_long/short).
+    /// Empty when the model has none. Graphs sharing one KV cache must bind the same set, or the
+    /// cached K and the new Q/K are rotated with different frequencies.
+    const std::set<std::string>& rope_factor_weights() const;
 
     /// Producer metadata recorded in the "ov-cgraph-v2" artifact.
     const ProducerInfo& producer() const;

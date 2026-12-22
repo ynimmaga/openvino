@@ -38,6 +38,28 @@ GraphSet::GraphSet(std::shared_ptr<GgmlModel> main,
                         ": the main artifact must be the largest window (it owns the KV cache)");
         OPENVINO_ASSERT(model->logits_size() == m_graphs.front().model->logits_size(),
                         "[GGML] all graphs must share one vocabulary");
+        // The graphs share the main artifact's KV cache, so they must rotate Q/K with the same RoPE
+        // factors. LongRoPE models (Phi-3/Phi-4) bind rope_factors_long or _short by the dump's
+        // llama.cpp context size, so a small window dumped with its own n_kv as context can differ.
+        const auto& main_rope = m_graphs.front().model->rope_factor_weights();
+        const auto& rope = model->rope_factor_weights();
+        if (rope != main_rope) {
+            const auto join = [](const std::set<std::string>& s) {
+                std::string r;
+                for (const auto& n : s) {
+                    r += (r.empty() ? "" : ", ") + n;
+                }
+                return r.empty() ? std::string("(none)") : r;
+            };
+            OPENVINO_THROW("[GGML] ",
+                           path,
+                           " binds RoPE factor weights [",
+                           join(rope),
+                           "] but the main artifact binds [",
+                           join(main_rope),
+                           "]; both share one KV cache. Re-export the window with N_CTX set to the "
+                           "same context size used to export the main artifact.");
+        }
         m_graphs.push_back(std::move(g));
     }
     // The runners write `tokens` mask rows of stride n_kv; refuse a mask too small for that
