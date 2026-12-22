@@ -1404,12 +1404,21 @@ void Graph::ShapeUpdatePlan::build(const std::vector<NodePtr>& executableNodes,
         m_childrenBegin.push_back(m_children.size());
     }
 
-    // The producers of dynamic outputs resize the output memory blocks the infer request swaps before each inference,
-    // so update them (and the nodes they are in place with) always
+    // updateShapes() of a producer fetches the memory of its output edges again. Memory blocks can be swapped between
+    // inferences outside of the update walk: the output blocks by the infer request, the state buffers by the memory
+    // nodes, the edges of inner graphs by their nodes. So update always the producers of dynamic outputs and the
+    // producers of the nodes that did not opt in (and the nodes they are in place with).
     std::vector<NodePtr> producers;
     for (const auto& output : outputNodes) {
         if (output && output->isDynamicNode()) {
             producers.push_back(output->getParentEdgeAt(0)->getParent());
+        }
+    }
+    for (size_t i = 0; i < executableNodes.size(); i++) {
+        if ((m_flags[i] & AlwaysPropagate) != 0) {
+            for (size_t port = 0; port < executableNodes[i]->getParentEdges().size(); port++) {
+                producers.push_back(executableNodes[i]->getParentEdgeAt(port)->getParent());
+            }
         }
     }
     std::unordered_set<const Node*> visited;

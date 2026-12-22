@@ -25,7 +25,8 @@ namespace ov::intel_cpu::node {
 class Input : public Node {
 public:
     [[nodiscard]] bool updatesDependOnInputsOnly() const override {
-        return true;
+        // not for the derived memory input nodes: their output shapes follow the state
+        return any_of(getType(), Type::Input, Type::Output);
     }
     struct InputConfig {
         MemoryDescPtr desc;
