@@ -209,6 +209,11 @@ struct Loader {
                                     weights[id]["gguf_name"].is_string(),
                                 "[GGML] ", lctx, ": malformed weights entry (missing string 'gguf_name')");
                 const std::string gname = weights[id]["gguf_name"];
+                // llama.cpp picks one of rope_factors_long/short by context size; record what this graph binds
+                // so graphs sharing a KV cache can be checked for the same RoPE table (GraphSet).
+                if (gname.find("rope_freqs") != std::string::npos || gname.find("rope_factors") != std::string::npos) {
+                    im.rope_factor_weights.insert(gname);
+                }
                 auto w = im.wmap.find(gname);
                 if (w == im.wmap.end()) {
                     // stable-diffusion.cpp prefixes its parameter names ("model.diffusion_model.") where the

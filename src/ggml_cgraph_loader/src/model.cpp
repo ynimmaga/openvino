@@ -241,6 +241,10 @@ size_t GgmlModel::token_count() const {
     return m_impl->n_tokens;
 }
 
+const std::set<std::string>& GgmlModel::rope_factor_weights() const {
+    return m_impl->rope_factor_weights;
+}
+
 size_t GgmlModel::logits_size() const {
     return static_cast<size_t>(m_impl->out.last->ne[0]);
 }

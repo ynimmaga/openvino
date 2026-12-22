@@ -67,6 +67,7 @@ struct GgmlModel::Impl {
     std::map<std::string, ggml_tensor*> wmap;  // gguf tensor name -> uploaded weight
     size_t n_kv = 0;                           // baked into the graph shapes; 0 when unknown
     size_t n_tokens = 0;  // rows per forward pass of a decoder / encoder graph; 0 when not recorded
+    std::set<std::string> rope_factor_weights;  // gguf names of the RoPE factor weights this graph binds
     ProducerInfo producer;
     struct GraphInputRecord {
         std::string id;
